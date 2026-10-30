@@ -45,6 +45,12 @@ OUTPUT_LOG="${OUTPUT_LOG:-setup_output.log}"  # everything the commands print (k
 ROCKYOU_GZ="${ROCKYOU_GZ:-/usr/share/wordlists/rockyou.txt.gz}"
 SECLISTS_DIR="${SECLISTS_DIR:-/usr/share/seclists}"
 BRAVE_KEYRING="/usr/share/keyrings/brave-browser-archive-keyring.gpg"
+ANTHROPIC_KEY_FPR="31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"  # fingerprint Anthropic publishes for its apt signing key
+CLAUDE_DESKTOP_KEYRING="/usr/share/keyrings/claude-desktop-archive-keyring.asc"
+CLAUDE_CODE_KEYRING="/usr/share/keyrings/claude-code-archive-keyring.asc"
+# ECC = everything-claude-code (github.com/affaan-m/everything-claude-code redirects to this repository)
+ECC_MARKETPLACE_URL="${ECC_MARKETPLACE_URL:-https://github.com/affaan-m/ECC}"
+ECC_PLUGIN="ecc@ecc"                    # <plugin>@<marketplace>, as named by the ECC marketplace
 
 FAILED_STEPS=()      # steps that failed on every attempt
 RECOVERED_STEPS=()   # steps that failed once but worked on the second attempt
@@ -217,6 +223,14 @@ is_installed() {
     return 1
 }
 
+# mark_skipped "App name"
+#   Says that the app is already installed and remembers it for the summary.
+mark_skipped() {
+    log_warning "$1 is already installed, skipping."
+    write_log INFO "Skipped $1: already installed"
+    SKIPPED_APPS+=("$1")
+}
+
 # skip_if_installed "App name" name...
 #   Succeeds (after saying so) when the app is already installed, so its download
 #   and install steps can be skipped:   skip_if_installed "App" name... || install_app
@@ -224,9 +238,7 @@ skip_if_installed() {
     local app="$1"
     shift
     is_installed "$@" || return 1
-    log_warning "$app is already installed, skipping."
-    write_log INFO "Skipped $app: already installed"
-    SKIPPED_APPS+=("$app")
+    mark_skipped "$app"
     return 0
 }
 
@@ -2775,7 +2787,8 @@ SPRITE_END
 # --demo: the same screen with made-up tasks, so you can watch Gandalf without installing anything
 DEMO_TASKS=("Updating package lists" "Upgrading installed packages" "Google Chrome" "Brave Browser" "Tor"
             "Discord" "Telegram Desktop" "Obsidian Markdown editor" "Sublime Text" "Terminator terminal"
-            "LibreOffice" "Flameshot" "SecLists" "Go" "assetfinder" "QBITorrent")
+            "LibreOffice" "Flameshot" "SecLists" "Go" "assetfinder" "QBITorrent"
+            "Claude Desktop" "Claude Code" "ECC plugin for Claude Code")
 demo_setup() {
     local label i
     for label in "${DEMO_TASKS[@]}"; do
@@ -2893,6 +2906,142 @@ unpack_rockyou() {
         return 0
     fi
     sudo gunzip "$ROCKYOU_GZ"
+}
+
+# True only if the key file holds exactly one key and that key has this fingerprint. (apt trusts
+# every key in a signed-by file, so a file that has the right key plus another one must fail.)
+# gpg gets a throw-away home directory, so it never writes into the home of whoever started the script.
+key_has_fingerprint() {
+    local keyfile="$1" fingerprint="$2" gpg_home fingerprints found=1
+    gpg_home="$(mktemp -d)" || return 1
+    # Only the fingerprint line right after each "pub" line: one per key, subkeys are not counted
+    fingerprints="$(GNUPGHOME="$gpg_home" gpg --show-keys --with-colons "$keyfile" 2>/dev/null | awk -F: '$1 == "pub" { want = 1 } $1 == "fpr" && want { print $10; want = 0 }')"
+    [[ "$fingerprints" == "$fingerprint" ]] && found=0
+    rm -rf "$gpg_home"
+    return "$found"
+}
+
+write_apt_source() {   # write_apt_source list_file "deb line"
+    echo "$2" | sudo tee "$1" > /dev/null
+}
+
+# install_from_anthropic_apt "Name" package key_url keyring_file source_list_file "deb line"
+#   Anthropic publishes its apps in apt repositories (so "apt upgrade" keeps them current). The
+#   key is downloaded to a temporary file and only copied into place (readable by apt, whatever
+#   the umask) if it is exactly the one key with Anthropic's published fingerprint. A key that
+#   is already in place is never touched by a download that fails.
+install_from_anthropic_apt() {
+    local name="$1" package="$2" key_url="$3" keyring="$4" list_file="$5" repo_line="$6" key_tmp
+
+    # curl downloads the signing key and gpg checks it
+    command -v curl > /dev/null 2>&1 || apt_install "curl" curl || return 1
+    command -v gpg > /dev/null 2>&1 || apt_install "gnupg" gnupg || return 1
+
+    key_tmp="$(mktemp)" || return 1
+    if ! run_step "Downloading the $name signing key" \
+            sudo curl -fsSL --connect-timeout 30 --max-time 120 -o "$key_tmp" "$key_url"; then
+        rm -f "$key_tmp"
+        log_warning "Skipping $name because its signing key could not be downloaded."
+        return 1
+    fi
+    if ! key_has_fingerprint "$key_tmp" "$ANTHROPIC_KEY_FPR"; then
+        rm -f "$key_tmp"
+        FAILED_STEPS+=("Verifying the $name signing key")  # listed in the summary, like every failed step
+        log_error "The $name signing key is not the single key with Anthropic's fingerprint ($ANTHROPIC_KEY_FPR), skipping $name."
+        return 1
+    fi
+    if ! run_step "Installing the $name signing key" sudo install -m 0644 "$key_tmp" "$keyring"; then
+        rm -f "$key_tmp"
+        return 1
+    fi
+    rm -f "$key_tmp"
+
+    run_step "Adding the $name apt repository" write_apt_source "$list_file" "$repo_line" || return 1
+    # A failed update is not fatal here, the install below may still work
+    run_step "Updating package lists for $name" sudo_apt update
+    apt_install "$name" "$package"
+}
+
+# Claude Desktop (beta for Debian 12+ / Ubuntu 22.04+). Anthropic only builds it for amd64 and arm64.
+install_claude_desktop() {
+    local arch
+    arch="$(dpkg --print-architecture)"
+    if [[ "$arch" != "amd64" && "$arch" != "arm64" ]]; then
+        log_warning "Skipping Claude Desktop because it is only built for amd64 and arm64 (this system is $arch)."
+        return 1
+    fi
+    install_from_anthropic_apt "Claude Desktop" claude-desktop \
+        https://downloads.claude.ai/claude-desktop/key.asc "$CLAUDE_DESKTOP_KEYRING" \
+        /etc/apt/sources.list.d/claude-desktop.list \
+        "deb [arch=amd64,arm64 signed-by=$CLAUDE_DESKTOP_KEYRING] https://downloads.claude.ai/claude-desktop/apt/stable stable main"
+}
+
+install_claude_code() {
+    install_from_anthropic_apt "Claude Code" claude-code \
+        https://downloads.claude.ai/keys/claude-code.asc "$CLAUDE_CODE_KEYRING" \
+        /etc/apt/sources.list.d/claude-code.list \
+        "deb [signed-by=$CLAUDE_CODE_KEYRING] https://downloads.claude.ai/claude-code/apt/stable stable main"
+}
+
+# Claude Code keeps its plugins in the home directory of the user who runs it. Under
+# "sudo bash script" that is $SUDO_USER, not root, so the ECC plugin is set up as that user.
+target_user() {
+    if (( EUID == 0 )) && [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+        echo "$SUDO_USER"
+    else
+        id -un
+    fi
+}
+
+# run_as_user command [args...]   (never waits for keyboard input)
+run_as_user() {
+    local user
+    user="$(target_user)"
+    if [[ "$user" == "$(id -un)" ]]; then
+        "$@" < /dev/null
+    else
+        sudo -u "$user" -H "$@" < /dev/null
+    fi
+}
+
+# Path of the user's claude command, or a failure if Claude Code is not installed. The native
+# installer puts it in ~/.local/bin, which is not on root's PATH, so the usual places are tried.
+find_claude() {
+    local home candidate
+    home="$(getent passwd "$(target_user)" | cut -d: -f6)"
+    for candidate in "$(command -v claude 2>/dev/null)" "$home/.local/bin/claude" "$home/.claude/local/claude"; do
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ecc_plugin_installed /path/to/claude
+ecc_plugin_installed() {
+    local plugins pattern="(^|[[:space:]])${ECC_PLUGIN}([[:space:]]|$)"
+    plugins="$(run_as_user "$1" plugin list 2>/dev/null)" || return 1
+    [[ $plugins =~ $pattern ]]
+}
+
+# Adds the ECC (everything-claude-code) plugin marketplace to Claude Code and installs the plugin (user scope).
+# Both claude commands can be repeated without harm. Claude Code loads the plugin the next time it starts.
+install_ecc_plugin() {
+    local claude
+    if ! claude="$(find_claude)"; then
+        log_warning "Skipping the ECC plugin because Claude Code is not installed."
+        return 1
+    fi
+    if ecc_plugin_installed "$claude"; then
+        mark_skipped "ECC plugin for Claude Code"
+        return 0
+    fi
+
+    # Claude Code clones the plugin marketplace with git
+    command -v git > /dev/null 2>&1 || apt_install "git" git || return 1
+    run_step "Adding the ECC plugin marketplace" run_as_user "$claude" plugin marketplace add "$ECC_MARKETPLACE_URL" || return 1
+    run_step "Installing the ECC plugin" run_as_user "$claude" plugin install "$ECC_PLUGIN"
 }
 
 # ----------------------------------------------------------------------------
@@ -3055,6 +3204,28 @@ skip_if_installed "Yandex Browser" yandex-browser-stable yandex-browser ||
     install_deb_from_url "Yandex Browser" \
         "https://browser.yandex.com/download?os=linux&package=deb" \
         yandex-browser.deb cleanup
+
+
+
+# Download and install the Claude Desktop app (from Anthropic's apt repository, so apt upgrade keeps it current)
+next_task "Claude Desktop"
+skip_if_installed "Claude Desktop" claude-desktop || install_claude_desktop
+
+
+
+# Install Claude Code (the ECC plugin below needs it; a Claude Code installed some other way counts too)
+next_task "Claude Code"
+if find_claude > /dev/null; then
+    mark_skipped "Claude Code"
+else
+    install_claude_code
+fi
+
+
+
+# Add ECC (github.com/affaan-m/everything-claude-code) to Claude Code
+next_task "ECC plugin for Claude Code"
+install_ecc_plugin
 
 
 

@@ -58,7 +58,6 @@ Options (optional):
 
 - `--demo` plays the animation with fake tasks, nothing is installed.
 - `--no-animation` plain text output, no picture and no progress bar.
-- `--ascii` Gandalf drawn with plain ASCII characters.
 - `--stacked` picture on top and output below it (the old layout).
 
 ---

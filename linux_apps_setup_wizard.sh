@@ -11,7 +11,6 @@ Usage: sudo bash linux_apps_setup_wizard.sh [options]
 
 Options:
   --no-animation   plain text output: no animation and no progress bar
-  --ascii          draw Gandalf with plain ASCII characters (no half-block pixel art)
   --stacked        keep the output below the picture instead of beside it (wide terminals)
   --demo           play the animation with fake tasks (nothing is installed)
   -h, --help       show this help
@@ -22,7 +21,6 @@ DEMO=0
 for arg in "$@"; do
     case "$arg" in
         --no-animation) NO_ANIMATION=1 ;;
-        --ascii)        ASCII_ONLY=1 ;;
         --stacked)      STACKED_ONLY=1 ;;
         --demo)         DEMO=1 ;;
         -h|--help)      usage; exit 0 ;;
@@ -273,8 +271,6 @@ TEE_PID=""
 TICK="${TICK:-0.15}" # seconds per animation frame
 TASK_NUM=0           # which task is running (for the progress bar)
 TOTAL_TASKS=0
-SMALL_W=54; SMALL_H=11   # size of the scenes below (keep in sync with scene_small / scene_large)
-LARGE_W=72; LARGE_H=18
 PIXLARGE_W=72; PIXLARGE_H=18   # the pixel-art scenes (scene_pixlarge, scene_pixmed)
 PIXMED_W=56; PIXMED_H=14
 SIDE_NAMES=(pixsideL pixside pixsidem pixsides)   # the pictures of the side-by-side layout, biggest first
@@ -285,12 +281,6 @@ LAYOUT=stacked                 # stacked: picture above the output / side: outpu
 SMOKE_MAXH=14                  # tallest smoke plume (rows)
 PANEL_POLL="${PANEL_POLL:-0.1}"    # seconds the output panel waits for new text before it looks at the layout again
 
-declare -A SGR=(     # colour letters used by the art -> terminal colour codes
-    [.]=$'\e[0m'  [w]=$'\e[97m' [g]=$'\e[37m' [d]=$'\e[90m'
-    [r]=$'\e[31m' [R]=$'\e[91m' [y]=$'\e[33m' [Y]=$'\e[93m'
-    [G]=$'\e[32m' [L]=$'\e[92m' [b]=$'\e[34m' [B]=$'\e[94m'
-    [c]=$'\e[36m' [C]=$'\e[96m' [m]=$'\e[35m' [M]=$'\e[95m'
-)
 WOBBLE=(0 1 1 2 2 2 1 1 0 -1 -1 -2 -2 -2 -1 -1)   # sideways sway of the smoke
 
 # Colours of the pixel-art scene: <letter><xterm 256-colour number>, used by the picture in scene_pixlarge
@@ -310,72 +300,8 @@ SMOKE_GLYPHS=("▓" "▒" "░" "·")
 SPARK_GLYPHS=("*" "+" "·")
 SPARK_COLORS=(229 192 114)
 
-# Paint one row of art. ui_paint "text" "colour letters"  ->  REPLY
-ui_paint() {
-    local txt=$1 col=$2 out="" prev="" ch c i n=${#1}
-    for (( i = 0; i < n; i++ )); do
-        ch=${txt:i:1}
-        if [[ $ch == " " ]]; then out+=" "; continue; fi
-        c=${col:i:1}
-        [[ -z $c ]] && c=.
-        if [[ $c != "$prev" ]]; then out+=${SGR[$c]}; prev=$c; fi
-        out+=$ch
-    done
-    REPLY=$out$'\e[0m'
-}
-
-# Colour letters for a sprite row, from the sprite's colour spec  ->  REPLY
-#   "rows:YR"  one colour per row of the sprite
-#   "=g@Y/y"   pairs of  <character><colour>
-ui_letters() {
-    local txt=$1 spec=$2 row=$3 out="" ch let i j n=${#1}
-    if [[ $spec == rows:* ]]; then
-        let=${spec:5+row:1}
-        [[ -z $let ]] && let=.
-        for (( i = 0; i < n; i++ )); do out+=$let; done
-    else
-        for (( i = 0; i < n; i++ )); do
-            ch=${txt:i:1}; let=.
-            for (( j = 0; j < ${#spec}; j += 2 )); do
-                if [[ ${spec:j:1} == "$ch" ]]; then let=${spec:j+1:1}; break; fi
-            done
-            out+=$let
-        done
-    fi
-    REPLY=$out
-}
-
-# Add an animated piece to the scene.
-#   ui_add_sprite <row> <col> <ticks per frame> <seq|rand> "<frames, separated by -- lines>" "<colour spec>"
-ui_add_sprite() {
-    local idx=$NSPR line i f=0 r=0 h=0 w=0 nf=1 pad
-    local -a lines
-    mapfile -t lines <<< "$5"
-    for line in "${lines[@]}"; do                       # size of the sprite
-        if [[ $line == "--" ]]; then nf=$(( nf + 1 )); continue; fi
-        (( ${#line} > w )) && w=${#line}
-    done
-    for line in "${lines[@]}"; do
-        [[ $line == "--" ]] && break
-        h=$(( h + 1 ))
-    done
-    SPR_R[idx]=$1; SPR_C[idx]=$2; SPR_PER[idx]=$3; SPR_MODE[idx]=$4
-    SPR_H[idx]=$h; SPR_N[idx]=$nf; SPR_LAST[idx]=-1; SPR_PIX[idx]=0
-    SPR_OFF[idx]=${#SPR_OUT[@]}
-    for line in "${lines[@]}"; do                       # paint every row once, now
-        if [[ $line == "--" ]]; then f=$(( f + 1 )); r=0; continue; fi
-        printf -v line '%-*s' "$w" "$line"
-        ui_letters "$line" "$6" "$r"
-        ui_paint "$line" "$REPLY"
-        SPR_OUT[SPR_OFF[idx] + f * h + r]=$REPLY
-        r=$(( r + 1 ))
-    done
-    NSPR=$(( NSPR + 1 ))
-}
-
 # Can this terminal show the pixel-art scene? It needs UTF-8 (block characters) and 256 colours.
 ui_pixel_ok() {
-    [[ -z $ASCII_ONLY ]] || return 1
     case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
         *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) ;;
         *) return 1 ;;
@@ -507,8 +433,6 @@ ui_layout_stacked() {
     SCENE=none
     if   ui_pixel_ok && (( ANIM_ROWS >= PIXLARGE_H + 1 && C >= PIXLARGE_W + 2 )); then SCENE=pixlarge
     elif ui_pixel_ok && (( ANIM_ROWS >= PIXMED_H + 1 && C >= PIXMED_W + 2 )); then SCENE=pixmed
-    elif (( ANIM_ROWS >= LARGE_H + 1 && C >= LARGE_W + 2 )); then SCENE=large
-    elif (( ANIM_ROWS >= SMALL_H + 1 && C >= SMALL_W + 2 )); then SCENE=small
     elif ui_pixel_ok && (( ANIM_ROWS >= 19 && C >= 46 )); then SCENE=pixsides      # tiny pictures: narrow terminals, phones
     elif ui_pixel_ok && (( ANIM_ROWS >= 14 && C >= 34 )); then SCENE=pixt2
     elif ui_pixel_ok && (( ANIM_ROWS >= 10 && C >= 24 )); then SCENE=pixt3
@@ -565,11 +489,10 @@ ui_publish_layout() {
 
 # Load the scene that fits (see ui_layout) and work out where everything goes on screen.
 ui_load_scene() {
-    local i src row col drift hcfg kind avail
-    local -a parts bgt bgc
+    local src row col drift hcfg kind avail
     NSPR=0; NSRC=0; NPREV=0
     SPR_R=(); SPR_C=(); SPR_PER=(); SPR_MODE=(); SPR_H=(); SPR_N=(); SPR_LAST=(); SPR_OFF=(); SPR_OUT=()
-    SPR_PIX=(); SPR_W=(); SPR_COFF=(); SPR_CELL=(); SPR_SYNC=(); CELLS=(); SC_KIND=ascii
+    SPR_PIX=(); SPR_W=(); SPR_COFF=(); SPR_CELL=(); SPR_SYNC=(); CELLS=()
     SRC_R=(); SRC_C=(); SRC_DRIFT=(); SRC_H=(); SRC_K=(); SRC_KIND=()
     PREV_R=(); PREV_C=()
     SEP_LINE=""; HEADER_LINE=""
@@ -578,22 +501,9 @@ ui_load_scene() {
     if [[ $SCENE != none ]]; then
         "scene_$SCENE"
         ui_place_scene
-        BGT=(); BGC=(); BG_OUT=()
-        if [[ $SC_KIND == pix ]]; then
-            ui_pix_block "$SC_PIX" "$SC_W"
-            BG_OUT=("${PIX_ROWS[@]}"); CELLS=("${PIX_CELLS[@]}")
-        else
-            mapfile -t bgt <<< "$SC_BG_TXT"
-            mapfile -t bgc <<< "$SC_BG_COL"
-            for (( i = 0; i < SC_H; i++ )); do
-                printf -v row '%-*s' "$SC_W" "${bgt[i]}"
-                printf -v col '%-*s' "$SC_W" "${bgc[i]}"
-                BGT[i]=$row; BGC[i]=$col
-                ui_paint "$row" "$col"
-                BG_OUT[i]=$REPLY
-            done
-        fi
-        for src in "${SC_SOURCES[@]}"; do               # smoke and bubble sources
+        ui_pix_block "$SC_PIX" "$SC_W"
+        BG_OUT=("${PIX_ROWS[@]}"); CELLS=("${PIX_CELLS[@]}")
+        for src in "${SC_SOURCES[@]}"; do               # smoke and spark sources
             read -r row col drift hcfg kind <<< "$src"
             SRC_R[NSRC]=$(( ART_TOP + row )); SRC_C[NSRC]=$(( ART_X + 1 + col ))
             SRC_DRIFT[NSRC]=$drift; SRC_KIND[NSRC]=$kind
@@ -602,11 +512,8 @@ ui_load_scene() {
             (( hcfg < avail )) && avail=$hcfg
             SRC_H[NSRC]=$avail
             case $kind in
-                bubble) SRC_K[NSRC]=2 ;;
                 spark)  SRC_K[NSRC]=4 ;;
                 gsmoke) SRC_K[NSRC]=$(( avail > 4 ? avail : 4 )) ;;
-                pipe)   SRC_K[NSRC]=$(( avail > 3 ? avail : 3 )) ;;
-                *)      SRC_K[NSRC]=$(( avail * 3 / 2 > 4 ? avail * 3 / 2 : 4 )) ;;
             esac
             NSRC=$(( NSRC + 1 ))
         done
@@ -621,18 +528,10 @@ ui_load_scene() {
 
 # What is on screen at (row, col) without any smoke on it  ->  REPLY
 ui_bg_cell() {
-    local sr=$(( $1 - ART_TOP )) sc=$(( $2 - ART_X - 1 )) ch c
+    local sr=$(( $1 - ART_TOP )) sc=$(( $2 - ART_X - 1 ))
     REPLY=" "
     if [[ $SCENE != none ]] && (( sr >= 0 && sr < SC_H && sc >= 0 && sc < SC_W )); then
-        if [[ $SC_KIND == pix ]]; then
-            REPLY=${CELLS[sr * SC_W + sc]}                 # pixel art: the copy that is kept up to date
-        else
-            ch=${BGT[sr]:sc:1}
-            if [[ -n $ch && $ch != " " ]]; then
-                c=${BGC[sr]:sc:1}
-                REPLY=${SGR[${c:-.}]}$ch$'\e[0m'
-            fi
-        fi
+        REPLY=${CELLS[sr * SC_W + sc]}                     # the copy of what is on screen that is kept up to date
     fi
 }
 
@@ -765,22 +664,18 @@ ui_tick() {
             fi
         fi
     done
-    # 3. smoke rises from the cauldron and the pipe, bubbles pop at the rim
+    # 3. smoke rises from the cauldron, sparks fly up
     ui_begin
     for (( s = 0; s < NSRC; s++ )); do
         hmax=${SRC_H[s]}; K=${SRC_K[s]}
         (( hmax < 1 )) && continue
-        case ${SRC_KIND[s]} in bubble) life=6 ;; spark) life=8 ;; *) life=$(( hmax * 3 )) ;; esac
+        case ${SRC_KIND[s]} in spark) life=8 ;; *) life=$(( hmax * 3 )) ;; esac
         for (( k = 0; k < K; k++ )); do
             age=$(( (t + k * life / K + s * 5) % life ))
             h=$(( age * hmax / life ))
             sway=${WOBBLE[(age / 2 + k * 3 + s * 4) % 16]}
             frac=$(( age * 100 / life ))
             case ${SRC_KIND[s]} in
-                bubble)
-                    dx=$(( (RANDOM % 7) - 3 ))
-                    case $(( age % 3 )) in 0) ch=o; c=L ;; 1) ch=O; c=L ;; *) ch=.; c=G ;; esac
-                    sgr=${SGR[$c]} ;;
                 gsmoke)                                     # green magic smoke: dense and bright, then thin and dark
                     dx=$(( sway * (h + 3) / 4 + SRC_DRIFT[s] * h / 2 ))
                     ch=${SMOKE_GLYPHS[frac * 4 / 100]}
@@ -789,11 +684,6 @@ ui_tick() {
                     dx=$(( ((k * 7 + age * 3) % 9) - 4 ))
                     ch=${SPARK_GLYPHS[frac * 3 / 100]}
                     sgr="${ESC}[38;5;${SPARK_COLORS[frac * 3 / 100]}m" ;;
-                *)
-                    dx=$(( sway * (h + 3) / 4 + SRC_DRIFT[s] * h / 2 ))
-                    if (( frac < 70 )); then ch=${PAREN:(k + age / 3) % 2:1}; else ch=${DOT:k % 2:1}; fi
-                    if (( frac < 35 )); then c=w; elif (( frac < 70 )); then c=g; else c=d; fi
-                    sgr=${SGR[$c]} ;;
             esac
             rr=$(( SRC_R[s] - h )); cc=$(( SRC_C[s] + dx ))
             if [[ ${SRC_KIND[s]} == gsmoke ]]; then         # a puff: wide and dense when fresh, small and thin when old
@@ -808,8 +698,6 @@ ui_tick() {
     done
     ui_end
 }
-PAREN="()"
-DOT=".'"
 
 # ---- the output panel of the side-by-side layout ----
 # A terminal can only scroll whole rows, never just the left columns. So in this layout everything the commands print
@@ -1111,239 +999,10 @@ ui_stop() {
     exec 4>&-
 }
 
-# ---- the scenes: pixel art for UTF-8 + 256 colour terminals (38+ lines: big, 30+ lines: compact),
-# ---- or ASCII art: small (24+ lines) and large (38+ lines) ----
-# art = the picture, colour map = one letter per character (see SGR above), sprites = the moving parts
-scene_small() {
-    SC_W=54 SC_H=11
-    SC_BG_TXT=$(cat <<'EOF'
-                          /\
-                         /  \
-                        /    \
-                    ___/______\___
-                       ( o  o )
-                   ====(  /\  )===
-         .-""""""""""\\\\||||////"        """-.
-        (             \\\||||///             )
-         `-.____________\\||//______________.-'
-
-
-EOF
-)
-    SC_BG_COL=$(cat <<'EOF'
-..........................dd
-.........................d..d
-........................d....d
-....................ggggddddddgggg
-.......................Y.w..w.Y
-...................yyyyY..YY..Yggg
-.........dgggggggggggwwwwwwwwwwwwg........gggd 
-........d.............wwwwwwwwww.............d
-.........dddddddddddddddwwwwwwdddddddddddddddd 
-
-
-EOF
-)
-    # paddle + hand: swings like a pendulum
-    ui_add_sprite 2 34 2 seq "$(cat <<'EOF'
-       /
-      / 
-     /  
-====@   
-"""/""""
---
-     /  
-    /   
-    /   
-====@   
-"""/""""
---
-   |    
-   |    
-   |    
-===@    
-"""|""""
---
- \      
-  \     
-  \     
-==@     
-"""\""""
---
-   |    
-   |    
-   |    
-===@    
-"""|""""
---
-     /  
-    /   
-    /   
-====@   
-"""/""""
-EOF
-)" '=g@Y/y\y|y"g'
-    # flames under the cauldron
-    ui_add_sprite 9 10 1 rand "$(cat <<'EOF'
-     )  (   ) (   )  (   ) (  )     
-   ( ) )( ( ) )( ( ) )( ( ) )( (   
---
-    (  ) (  )  ) (  )  ( )  (  )    
-   ) ( ( )) ( ) )( ( ( ) )( ) )(   
---
-     (  )  ) (  (  )  )  (  ) (     
-   ( ) )( ) ( ( ) )( ( ) )( ( ) )   
---
-    ) (  )(  ) (  ) (  )(  ) (  (   
-   ( )( ) )( ( ) ( )( ( ) )( )( )   
-EOF
-)" 'rows:YR'
-    # glowing pipe bowl
-    ui_add_sprite 5 16 3 seq "$(cat <<'EOF'
-(_)
---
-(*)
---
-(_)
---
-(.)
-EOF
-)" '(y)y_R*R.R'
-    # smoke / bubble sources: scene-row scene-col drift height kind
-    SC_SOURCES=("5 11 -1 99 plume" "5 46 1 99 plume" "4 17 -1 99 pipe")
-}
-
-scene_large() {
-    SC_W=72 SC_H=18
-    SC_BG_TXT=$(cat <<'EOF'
-   .                               /\       .               +
-            *               .     /  \
-  ,--.                           /    \                              *
- (    )                         /      \
-  `-|'                         /        \                         .
-    |   .                     /__________\
-    |                    _.--'------------'--._
-    |                       ( \  o    o  / )
-    |                       (      /\      )
-    |                 =======\   ,====,   /=====
-    |      .-""""""""""""""\\\\\\||||||||///////         """-.
-    |     /                 \\\\\||||||||///////               \
-    |     (                  \\\\|||||||||//////               )
-    |      \                   \\\||||||||/////               /
-    |       `-.__________________\\||||||////________________.-'
-    |
-
-
-EOF
-)
-    SC_BG_COL=$(cat <<'EOF'
-...d...............................dd.......d...............d
-............d...............d.....d..d
-..yyyy...........................d....d..............................d
-.y....y.........................d......d
-..yyyy.........................d........d.........................d
-....y...d.....................dggggggggggd
-....y....................gggggddddddddddddggggg
-....y.......................Y.w..Y....Y..Y.w
-....y.......................Y......YY......Y
-....y.................yyyyyyyY...Ywwwww...Yggggg
-....y......dgggggggggggggggwwwwwwwwwwwwwwwwwwwww.........ggggg
-....y.....d.................wwwwwwwwwwwwwwwwwwww...............d
-....y.....d..................wwwwwwwwwwwwwwwwwww...............d
-....y......d...................wwwwwwwwwwwwwwww...............d
-....y.......dddddddddddddddddddddwwwwwwwwwwwwddddddddddddddddd  
-....y
-
-
-EOF
-)
-    # paddle + hand: swings like a pendulum
-    ui_add_sprite 4 48 2 seq "$(cat <<'EOF'
-       / 
-       / 
-      /  
-      /  
-     /   
-=====@   
-""""/""""
---
-      /  
-      /  
-     /   
-     /   
-     /   
-====@    
-""""/""""
---
-    |    
-    |    
-    |    
-    |    
-    |    
-====@    
-""""|""""
---
-  \      
-  \      
-   \     
-   \     
-   \     
-====@    
-""""\""""
---
-    |    
-    |    
-    |    
-    |    
-    |    
-====@    
-""""|""""
---
-      /  
-      /  
-     /   
-     /   
-     /   
-====@    
-""""/""""
-EOF
-)" '=g@Y/y\y|y"g'
-    # flames under the cauldron
-    ui_add_sprite 15 10 1 rand "$(cat <<'EOF'
-      )   (    )  (    )   (   )  (    )   (        
-    ( )  ) (  ( ) )  ( ( )  ) ( (  ) )  ( )  (      
-   ) ( ) ( ) )( ( ( ) )( ) ( ( ) )( ) ( ) ( ( )     
---
-     (    )   (   )   (    )   (   )   (    )       
-    ) (  ( ) )  ( ) ) (  ( ) )  ( ) ) (  ( )  )     
-   ( ) ( ) ( ( ) )( ) ( ) )( ( ) ( )( ) ) ( ) )(    
---
-       )  (   )   (   )  (    )   (   )  (          
-    ( ) )  ( ( )  ) (  ( ) )  ( (  ) ) (  ( ) )     
-   ) ( )( ) ( ) ( ( )( ) ( ( ) )( ) ( )( ) ) ( (    
---
-      (   )    (  )   (    )  (   )   (    )        
-    ) ( ) (  ) ( ( ) (  ) ) ( ( ) )  ( ) (  ) ( )   
-   ( )( ) ( )( ) ) ( ( ) )( ) ( ) )( ( ) ( ) )( ) ( 
-EOF
-)" 'rows:YyR'
-    # glowing pipe bowl
-    ui_add_sprite 9 19 3 seq "$(cat <<'EOF'
-(_)
---
-(*)
---
-(_)
---
-(.)
-EOF
-)" '(y)y_R*R.R'
-    # smoke sources: scene-row scene-col drift height kind
-    SC_SOURCES=("9 13 -1 99 plume" "9 59 1 99 plume" "8 20 -1 99 pipe")
-}
-
+# ---- the scenes: pixel art for UTF-8 + 256 colour terminals (38+ lines: big, 30+ lines: compact) ----
+# picture = rows of colour letters (see PIXPAL), sprites = the moving parts
 scene_pixlarge() {
-    SC_KIND=pix SC_W=72 SC_H=18
+    SC_W=72 SC_H=18
     # the picture: 2 rows of the text below = 1 row of the terminal; letters are colours (see PIXPAL), . = nothing
     SC_PIX=$(cat <<'EOF'
 ....nnnn...................L............................................
@@ -1587,7 +1246,7 @@ EOF
 }
 
 scene_pixmed() {
-    SC_KIND=pix SC_W=56 SC_H=14
+    SC_W=56 SC_H=14
     SC_PIX=$(cat <<'EOF'
 ...nnnn..............L..................................
 ..njffjn........LLLLLFLL................................
@@ -1786,7 +1445,7 @@ EOF
 }
 
 scene_pixside() {
-    SC_KIND=pix SC_W=88 SC_H=36
+    SC_W=88 SC_H=36
     ui_set_palette "a28 b35 c41 d47 e52 f94 g121 h136 i137 j157 k178 l180 m202 n220 o223 p233 q235 r237 s239 t241 u243 v245 w247 x249 y253 z255"
     # the picture: 2 rows of the text below = 1 row of the terminal; a letter is a colour (see the palette above), . = nothing
     SC_PIX=$(cat <<'EOF'
@@ -2091,7 +1750,7 @@ SPRITE_END
 }
 
 scene_pixsidem() {
-    SC_KIND=pix SC_W=66 SC_H=27
+    SC_W=66 SC_H=27
     ui_set_palette "a28 b35 c41 d47 e52 f94 g121 h136 i137 j157 k178 l180 m202 n220 o223 p233 q235 r237 s239 t241 u243 v245 w247 x249 y253 z255"
     # the picture: 2 rows of the text below = 1 row of the terminal; a letter is a colour (see the palette above), . = nothing
     SC_PIX=$(cat <<'EOF'
@@ -2342,7 +2001,7 @@ SPRITE_END
 }
 
 scene_pixsides() {
-    SC_KIND=pix SC_W=44 SC_H=18
+    SC_W=44 SC_H=18
     ui_set_palette "a28 b35 c41 d47 e52 f94 g137 h178 i180 j202 k220 l223 m233 n235 o237 p239 q241 r243 s245 t247 u249 v253 w255"
     # the picture: 2 rows of the text below = 1 row of the terminal; a letter is a colour (see the palette above), . = nothing
     SC_PIX=$(cat <<'EOF'
@@ -2515,7 +2174,7 @@ SPRITE_END
 }
 
 scene_pixt2() {
-    SC_KIND=pix SC_W=32 SC_H=13
+    SC_W=32 SC_H=13
     ui_set_palette "a28 b35 c41 d47 e52 f94 g137 h180 i202 j220 k223 l233 m235 n237 o239 p241 q243 r245 s249 t253 u255"
     # the picture: 2 rows of the text below = 1 row of the terminal; a letter is a colour (see the palette above), . = nothing
     SC_PIX=$(cat <<'EOF'
@@ -2666,7 +2325,7 @@ SPRITE_END
 }
 
 scene_pixt3() {
-    SC_KIND=pix SC_W=22 SC_H=9
+    SC_W=22 SC_H=9
     ui_set_palette "a35 b41 c47 d52 e94 f178 g180 h202 i220 j233 k235 l237 m239 n241 o243 p245 q249 r253 s255"
     # the picture: 2 rows of the text below = 1 row of the terminal; a letter is a colour (see the palette above), . = nothing
     SC_PIX=$(cat <<'EOF'

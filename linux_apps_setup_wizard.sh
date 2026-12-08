@@ -1,5 +1,5 @@
 #!/bin/bash
-# Installs a set of apps and tools while Gandalf stirs his cauldron on screen. Apps that are
+# Installs a set of apps and tools while a picture of an old wizard is shown on screen. Apps that are
 # already installed are skipped, every step that fails is tried a second time, failures are
 # logged to error_log.txt and everything is summarized at the end.
 VERSION="4.0.0"
@@ -11,7 +11,6 @@ Usage: sudo bash linux_apps_setup_wizard.sh [options]
 
 Options:
   --no-animation   plain text output: no animation and no progress bar
-  --stacked        keep the output below the picture instead of beside it (wide terminals)
   --demo           play the animation with fake tasks (nothing is installed)
   -h, --help       show this help
 EOF
@@ -21,7 +20,6 @@ DEMO=0
 for arg in "$@"; do
     case "$arg" in
         --no-animation) NO_ANIMATION=1 ;;
-        --stacked)      STACKED_ONLY=1 ;;
         --demo)         DEMO=1 ;;
         -h|--help)      usage; exit 0 ;;
         *)              echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
@@ -254,54 +252,37 @@ go_bin_dir() {
 # ----------------------------------------------------------------------------
 # THE ANIMATION - nothing in here installs anything, you can skip reading this part
 # ----------------------------------------------------------------------------
-# ----------------------------------------------------------------------------
-# Animation: Gandalf stirring his cauldron (top half of the screen), the output of the
-# commands (bottom half, scrolls) and a progress bar (last line).
+# Animation: a picture of the old wizard on the right half of the screen (one of several, a different one
+# every run), the output of the commands on the left half and a progress bar on the last line that shows how
+# much is done.
 #
-# How it works: the screen is split with a terminal "scroll region", so command output only
-# scrolls in the lower part. A background process draws the animation in the upper part. Each
-# thing it draws is ONE write that saves the cursor, draws and restores the cursor, so it can
-# never scramble the text the commands print at the same time.
+# How it works: a background process draws the picture and keeps the progress bar up to date. Each thing it
+# draws is ONE write that saves the cursor, draws and restores the cursor, so it can never scramble the text
+# the commands print at the same time. The pictures were made beforehand from photos (tools/render_wizard_art.py)
+# and are stored further down in this file (WIZARD ART), compressed. Every character shows two pixels (a half
+# block), so a terminal with true colour or 256 colours shows them like small photos.
 # ----------------------------------------------------------------------------
 ESC=$'\e'
 UI_ACTIVE=0          # 1 while the animated screen is on
 UI_DIR=""            # temp dir shared with the animation process
 ANIM_PID=""
 TEE_PID=""
-TICK="${TICK:-0.15}" # seconds per animation frame
+TICK="${TICK:-0.15}" # seconds between two screen updates (progress bar, window size)
 TASK_NUM=0           # which task is running (for the progress bar)
 TOTAL_TASKS=0
-PIXLARGE_W=72; PIXLARGE_H=18   # the pixel-art scenes (scene_pixlarge, scene_pixmed)
-PIXMED_W=56; PIXMED_H=14
-SIDE_NAMES=(pixsideL pixside pixsidem pixsides)   # the pictures of the side-by-side layout, biggest first
-SIDE_WS=(176 88 66 44); SIDE_HS=(72 36 27 18)   # their size in columns and rows
-SIDE_LEFT=(60 44 40 36)                 # narrowest output panel that still reads well next to each of them
-SC_ZOOM=1                               # 2 while scene_pixsideL builds the double-size picture from scene_pixside
-LAYOUT=stacked                 # stacked: picture above the output / side: output left, picture right
-SMOKE_MAXH=14                  # tallest smoke plume (rows)
+LAYOUT=plain         # side: output on the left, picture on the right / plain: no picture, only the output and the bar
+ART_NAME=none        # which picture in which size is on screen (picture:stored size:columns), none = no picture
+ART_LOADED=""        # the picture that is loaded in ART_ROWS
+ART_IMG=0            # which picture this run shows (see ui_pick_picture)
+ART_STATE_DIR="${ART_STATE_DIR:-${HOME:-/nonexistent}/.cache/linux_apps_setup_wizard}"   # remembers the picture of the last run
+ART_MIN_LEFT=34      # narrowest output panel that still reads well
 PANEL_POLL="${PANEL_POLL:-0.1}"    # seconds the output panel waits for new text before it looks at the layout again
 
-WOBBLE=(0 1 1 2 2 2 1 1 0 -1 -1 -2 -2 -2 -1 -1)   # sideways sway of the smoke
+# One letter per colour of the picture's palette (the same 64 letters the renderer uses)
+ART_ALPHABET=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/
 
-# Colours of the pixel-art scene: <letter><xterm 256-colour number>, used by the picture in scene_pixlarge
-PIXPAL="a22 b23 c28 d35 e47 f52 g58 h85 i88 j94 k115 l121 m130 n136 o137 p157 q160 r180 s187 t202 u208 v214 w220 x223 y226 z230 A233 B234 C235 D236 E237 F238 G239 H240 I241 J242 K243 L244 M245 N246 O247 P248 Q250 R251 S252 T255"
-declare -A PFG PBG
-ui_set_palette() {                      # ui_set_palette ["<letter><colour> ..."]   (default: PIXPAL above)
-    local tok
-    PFG=(); PBG=()
-    for tok in ${1:-$PIXPAL}; do
-        PFG[${tok:0:1}]=$'\e[38;5;'${tok:1}m
-        PBG[${tok:0:1}]=$'\e[48;5;'${tok:1}m
-    done
-}
-ui_set_palette
-GREEN_SMOKE=(121 85 48 41 35 29 23)    # fresh magic smoke is bright, old smoke fades
-SMOKE_GLYPHS=("▓" "▒" "░" "·")
-SPARK_GLYPHS=("*" "+" "·")
-SPARK_COLORS=(229 192 114)
-
-# Can this terminal show the pixel-art scene? It needs UTF-8 (block characters) and 256 colours.
-ui_pixel_ok() {
+# Can this terminal show the picture? It needs UTF-8 (for the output panel) and 256 colours.
+ui_art_ok() {
     case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
         *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) ;;
         *) return 1 ;;
@@ -309,168 +290,101 @@ ui_pixel_ok() {
     [[ $TERM == *256color* || $COLORTERM == truecolor || $COLORTERM == 24bit ]]
 }
 
-# Turn pixel art into terminal text: two rows of pixels become one row of half-block characters.
-#   ui_pix_block "<pixel rows>" <width>  ->  PIX_ROWS  (one string per terminal row)
-#                                            PIX_CELLS (one self-contained string per character cell)
-ui_pix_block() {
-    local -a px
-    local w=$2 r x t b top bot glyph fg bg row cell curfg curbg nrows
-    mapfile -t px <<< "$1"
-    nrows=$(( ${#px[@]} / 2 ))
-    PIX_ROWS=(); PIX_CELLS=()
-    for (( r = 0; r < nrows; r++ )); do
-        top=${px[2 * r]}; bot=${px[2 * r + 1]}
-        row=""; curfg=""; curbg=""
-        for (( x = 0; x < w; x++ )); do
-            t=${top:x:1}; b=${bot:x:1}
-            if   [[ $t == . && $b == . ]]; then glyph=" ";  fg="";  bg=default
-            elif [[ $b == . ]];            then glyph="▀"; fg=$t; bg=default
-            elif [[ $t == . ]];            then glyph="▄"; fg=$b; bg=default
-            elif [[ $t == "$b" ]];         then glyph="█"; fg=$t; bg=any
-            else                                glyph="▀"; fg=$t; bg=$b
-            fi
-            cell=""
-            [[ -n $fg ]] && cell+=${PFG[$fg]}
-            [[ $bg != default && $bg != any ]] && cell+=${PBG[$bg]}
-            PIX_CELLS[r * w + x]=$cell$glyph$'\e[0m'
-            if [[ -n $fg && $fg != "$curfg" ]]; then row+=${PFG[$fg]}; curfg=$fg; fi    # keep the colour codes short
-            if [[ $bg == default ]]; then
-                if [[ -n $curbg ]]; then row+=$'\e[49m'; curbg=""; fi
-            elif [[ $bg != any && $bg != "$curbg" ]]; then
-                row+=${PBG[$bg]}; curbg=$bg
-            fi
-            row+=$glyph
-        done
-        PIX_ROWS[r]=$row$'\e[0m'
-    done
+# Choose the picture of this run: a random one, but never the one of the last run (that one is kept in a small file)
+ui_pick_picture() {
+    local n=${#WIZARD_ART_NAMES[@]} last=-1 file=$ART_STATE_DIR/last_picture seed=${EPOCHREALTIME/./}
+    RANDOM=$(( $$ ^ ${seed:-0} ))                       # a new start for the random numbers every run
+    if [[ -f $file && ! -L $file ]]; then { read -r last < "$file"; } 2> /dev/null; fi
+    [[ $last =~ ^[0-9]+$ ]] || last=-1
+    if (( last >= 0 && last < n && n > 1 )); then
+        ART_IMG=$(( (last + 1 + RANDOM % (n - 1)) % n ))
+    else
+        ART_IMG=$(( RANDOM % n ))
+    fi
+    if [[ ! -L $file && ! -L $ART_STATE_DIR ]]; then
+        { mkdir -p "$ART_STATE_DIR" && printf '%s\n' "$ART_IMG" > "$file"; } 2> /dev/null || true
+    fi
 }
 
-# Add an animated piece of pixel art to the scene.
-#   ui_add_psprite <row> <col> <ticks per frame> <seq|rand> "<frames, separated by -- lines>" [0 = smoke never reaches it]
-ui_add_psprite() {
-    local idx=$NSPR line f=0 w h=0 r c frame=""
-    local -a lines
-    if (( SC_ZOOM == 2 )); then ui_zoom_text "$5"; set -- $(( $1 * 2 )) $(( $2 * 2 )) "$3" "$4" "$REPLY" "$6"; fi
-    mapfile -t lines <<< "$5"
-    w=${#lines[0]}
-    SPR_R[idx]=$1; SPR_C[idx]=$2; SPR_PER[idx]=$3; SPR_MODE[idx]=$4
-    SPR_PIX[idx]=1; SPR_W[idx]=$w; SPR_LAST[idx]=-1; SPR_SYNC[idx]=${6:-1}
-    SPR_OFF[idx]=${#SPR_OUT[@]}; SPR_COFF[idx]=${#SPR_CELL[@]}
-    for line in "${lines[@]}" "--"; do                  # the extra "--" ends the last frame
-        if [[ $line == "--" ]]; then
-            ui_pix_block "${frame%$'\n'}" "$w"
-            h=${#PIX_ROWS[@]}
-            for (( r = 0; r < h; r++ )); do
-                SPR_OUT[SPR_OFF[idx] + f * h + r]=${PIX_ROWS[r]}
-                for (( c = 0; c < w; c++ )); do
-                    SPR_CELL[SPR_COFF[idx] + (f * h + r) * w + c]=${PIX_CELLS[r * w + c]}
-                done
-            done
-            f=$(( f + 1 )); frame=""
-        else
-            frame+=$line$'\n'
-        fi
-    done
-    SPR_H[idx]=$h; SPR_N[idx]=$f
-    NSPR=$(( NSPR + 1 ))
-}
-
-# Every pixel of a picture (text rows of palette letters, frames separated by "--" lines) becomes 2x2 pixels  ->  REPLY
-ui_zoom_text() {
-    local -a rows
-    local line out="" i n c dbl
-    mapfile -t rows <<< "$1"
-    for line in "${rows[@]}"; do
-        if [[ $line == "--" ]]; then out+=$line$'\n'; continue; fi
-        dbl=""; n=${#line}
-        for (( i = 0; i < n; i++ )); do c=${line:i:1}; dbl+=$c$c; done
-        out+=$dbl$'\n'$dbl$'\n'
-    done
-    REPLY=${out%$'\n'}
-}
-
-# The double-size picture: scene_pixside with every pixel doubled (nothing extra to store in the script)
-scene_pixsideL() {
-    local s row col drift hcfg kind
-    local -a src=()
-    SC_ZOOM=2
-    scene_pixside
-    ui_zoom_text "$SC_PIX"; SC_PIX=$REPLY
-    SC_W=$(( SC_W * 2 )); SC_H=$(( SC_H * 2 ))
-    for s in "${SC_SOURCES[@]}"; do
-        read -r row col drift hcfg kind <<< "$s"
-        (( hcfg < 99 )) && hcfg=$(( hcfg * 2 ))
-        src+=("$(( row * 2 )) $(( col * 2 )) $drift $hcfg $kind")
-    done
-    SC_SOURCES=("${src[@]}")
-    SC_ZOOM=1
-}
-
-# Big enough for the side-by-side layout (output on the left, the big picture on the right)?
+# Big enough for the side-by-side layout (output on the left, the picture on the right)?
 # (The output panel cuts text by characters, so bash itself must be in a UTF-8 locale, not only the terminal.)
 ui_side_fits() {
-    local glyph="▀"
-    ui_pixel_ok && (( ${#glyph} == 1 )) && ui_side_pick
+    local glyph="│"
+    ui_art_ok && (( ${#glyph} == 1 )) && ui_side_pick
 }
 
-# The biggest picture that fits next to an output panel  ->  SIDE_I (0 = biggest, -1 = none; the exit status says so too)
+# The biggest square picture that fits in the right half of the screen (a character is as high as two pixels)
+#   ->  ART_NAME ART_W ART_H (none: nothing fits; the exit status says so too)
 ui_side_pick() {
-    local i
-    SIDE_I=-1
-    for i in 0 1 2 3; do
-        if (( L >= SIDE_HS[i] + 2 && C >= SIDE_WS[i] + 3 + SIDE_LEFT[i] )); then SIDE_I=$i; return 0; fi
+    local n s
+    ART_NAME=none
+    (( C / 2 - 1 >= ART_MIN_LEFT )) || return 1
+    n=$(( C - C / 2 ))                                  # width of the right half
+    (( n > 2 * (L - 1) )) && n=$(( 2 * (L - 1) ))       # height of the screen (without the bar) in pixels
+    (( n > WIZARD_ART_SIZES[-1] )) && n=${WIZARD_ART_SIZES[-1]}
+    n=$(( n - n % 2 ))
+    (( n >= 24 )) || return 1
+    for s in "${WIZARD_ART_SIZES[@]}"; do (( s >= n )) && break; done   # the smallest stored size that is not smaller
+    ART_NAME=$ART_IMG:$s:$n; ART_W=$n; ART_H=$(( n / 2 ))
+}
+
+# Decode the picture (decompress, scale it down to the size that fits, make one string per terminal row)  ->  ART_ROWS ART_N
+# Every character is an upper half block: the text colour is the upper pixel, the background colour the lower one.
+ui_load_art() {
+    local -a lines fg bg sxs
+    local -A idx=()
+    local img src n i x r pr pg pb pn top bot t b key last row palette cols rows frames truecolor=0
+    [[ $ART_LOADED == "$ART_NAME" ]] && return 0
+    ART_ROWS=(); ART_LOADED=""
+    IFS=: read -r img src n <<< "$ART_NAME"
+    mapfile -t lines < <(wizard_art_data "$img" "$src" | base64 -d 2> /dev/null | gzip -dc 2> /dev/null)
+    read -r cols rows frames palette <<< "${lines[0]}"
+    [[ $cols =~ ^[0-9]+$ && $palette =~ ^[0-9]+$ && $n =~ ^[0-9]+$ ]] || return 1
+    (( cols == src && n <= src && palette <= ${#ART_ALPHABET} && ${#lines[@]} == 1 + palette + src )) || return 1
+    [[ $COLORTERM == truecolor || $COLORTERM == 24bit ]] && truecolor=1
+    for (( i = 0; i < palette; i++ )); do
+        read -r pr pg pb pn <<< "${lines[1 + i]}"
+        idx[${ART_ALPHABET:i:1}]=$i
+        if (( truecolor )); then fg[i]="38;2;$pr;$pg;$pb"; bg[i]="48;2;$pr;$pg;$pb"
+        else fg[i]="38;5;$pn"; bg[i]="48;5;$pn"; fi
     done
-    return 1
+    for (( x = 0; x < n; x++ )); do sxs[x]=$(( x * src / n )); done      # the nearest pixel of the stored picture
+    for (( r = 0; r < n / 2; r++ )); do
+        top=${lines[1 + palette + 2 * r * src / n]}; bot=${lines[1 + palette + (2 * r + 1) * src / n]}
+        row=""; last=""
+        for (( x = 0; x < n; x++ )); do
+            t=${idx[${top:sxs[x]:1}]}; b=${idx[${bot:sxs[x]:1}]}
+            key="$t;$b"
+            if [[ $key != "$last" ]]; then row+=$'\e['${fg[t]}';'${bg[b]}m; last=$key; fi
+            row+="▀"
+        done
+        ART_ROWS[r]=$row$'\e[0m'
+    done
+    ART_W=$n; ART_H=$(( n / 2 )); ART_N=1
+    ART_LOADED=$ART_NAME
 }
 
 ui_layout() {
-    if [[ $LAYOUT == side ]]; then ui_layout_side; else ui_layout_stacked; fi
+    if [[ $LAYOUT == side ]]; then ui_layout_side; else ui_layout_plain; fi
 }
 
-# Stacked: the picture gets the top half of the screen, the output scrolls below it.
-ui_layout_stacked() {
-    ANIM_ROWS=$(( L / 2 ))
-    SCENE=none
-    if   ui_pixel_ok && (( ANIM_ROWS >= PIXLARGE_H + 1 && C >= PIXLARGE_W + 2 )); then SCENE=pixlarge
-    elif ui_pixel_ok && (( ANIM_ROWS >= PIXMED_H + 1 && C >= PIXMED_W + 2 )); then SCENE=pixmed
-    elif ui_pixel_ok && (( ANIM_ROWS >= 19 && C >= 46 )); then SCENE=pixsides      # tiny pictures: narrow terminals, phones
-    elif ui_pixel_ok && (( ANIM_ROWS >= 14 && C >= 34 )); then SCENE=pixt2
-    elif ui_pixel_ok && (( ANIM_ROWS >= 10 && C >= 24 )); then SCENE=pixt3
-    fi
-    [[ $SCENE == none ]] && ANIM_ROWS=0                 # too small: progress bar only
-    REGION_TOP=$(( ANIM_ROWS + 1 ))                     # output scrolls between these rows
-    REGION_BOT=$(( L - 1 ))
-    AREA_R0=1; AREA_R1=$(( ANIM_ROWS - 1 )); AREA_C0=1; AREA_C1=$(( C - 1 ))   # where smoke may be drawn
-    SMOKE_MAXH=14
+# Plain: no picture, the output scrolls in the whole screen above the progress bar.
+ui_layout_plain() {
+    ART_NAME=none
+    REGION_TOP=1; REGION_BOT=$(( L - 1 ))
 }
 
-# Side by side: the output panel on the left (about 42% of the width), a thin divider, the picture on the right.
+# Side by side: the output panel on the left half, a thin divider, the picture in the middle of the right half.
 ui_layout_side() {
-    SCENE=none
-    if ui_side_pick; then
-        SCENE=${SIDE_NAMES[SIDE_I]}
-        LP_W=$(( C * 42 / 100 ))
-        (( LP_W > C - SIDE_WS[SIDE_I] - 3 )) && LP_W=$(( C - SIDE_WS[SIDE_I] - 3 ))
-        (( LP_W < SIDE_LEFT[SIDE_I] )) && LP_W=${SIDE_LEFT[SIDE_I]}
+    if ui_side_pick && ui_load_art; then
+        LP_W=$(( C / 2 - 1 ))
         RP_COL=$(( LP_W + 2 )); RP_W=$(( C - LP_W - 1 ))
+        ART_ROW0=$(( 1 + (L - 1 - ART_H) / 2 )); ART_COL0=$(( RP_COL + (RP_W - ART_W) / 2 ))
     else                                                # too small for the picture: only the output, over the whole width
+        ART_NAME=none
         LP_W=$C; RP_COL=$(( C + 1 )); RP_W=0
     fi
     PANEL_COL=1; PANEL_ROW=2; PANEL_W=$LP_W; PANEL_H=$(( L - 2 ))   # output rows 2 .. L-1 (row 1 = title, row L = progress bar)
-    AREA_R0=1; AREA_R1=$(( L - 1 )); AREA_C0=$RP_COL; AREA_C1=$(( C - 1 ))
-    ANIM_ROWS=0; REGION_TOP=1; REGION_BOT=$(( L - 1 ))
-    SMOKE_MAXH=24
-}
-
-# Where the scene stands on the screen
-ui_place_scene() {
-    if [[ $LAYOUT == side ]]; then
-        ART_TOP=$(( L - SC_H ))                         # on the bottom row above the progress bar
-        ART_X=$(( RP_COL - 1 + (RP_W - SC_W) / 2 ))
-    else
-        ART_TOP=$(( ANIM_ROWS - SC_H ))                 # on the separator line
-        ART_X=$(( (C - SC_W) / 2 ))
-    fi
 }
 
 # A title line of the given width: dashes, the name and version in the middle  ->  REPLY
@@ -487,52 +401,10 @@ ui_publish_layout() {
     printf '%s %s %s %s %s .\n' "$LAYOUT_GEN" "$PANEL_COL" "$PANEL_ROW" "$PANEL_W" "$PANEL_H" > "$UI_DIR/layout"
 }
 
-# Load the scene that fits (see ui_layout) and work out where everything goes on screen.
+# Load the picture that fits (see ui_layout) and the title line
 ui_load_scene() {
-    local src row col drift hcfg kind avail
-    NSPR=0; NSRC=0; NPREV=0
-    SPR_R=(); SPR_C=(); SPR_PER=(); SPR_MODE=(); SPR_H=(); SPR_N=(); SPR_LAST=(); SPR_OFF=(); SPR_OUT=()
-    SPR_PIX=(); SPR_W=(); SPR_COFF=(); SPR_CELL=(); SPR_SYNC=(); CELLS=()
-    SRC_R=(); SRC_C=(); SRC_DRIFT=(); SRC_H=(); SRC_K=(); SRC_KIND=()
-    PREV_R=(); PREV_C=()
-    SEP_LINE=""; HEADER_LINE=""
-    ui_set_palette                                      # a scene may switch to its own colours
-    SC_ZOOM=1
-    if [[ $SCENE != none ]]; then
-        "scene_$SCENE"
-        ui_place_scene
-        ui_pix_block "$SC_PIX" "$SC_W"
-        BG_OUT=("${PIX_ROWS[@]}"); CELLS=("${PIX_CELLS[@]}")
-        for src in "${SC_SOURCES[@]}"; do               # smoke and spark sources
-            read -r row col drift hcfg kind <<< "$src"
-            SRC_R[NSRC]=$(( ART_TOP + row )); SRC_C[NSRC]=$(( ART_X + 1 + col ))
-            SRC_DRIFT[NSRC]=$drift; SRC_KIND[NSRC]=$kind
-            avail=$(( SRC_R[NSRC] - 1 ))                # rows above the source, up to the top of the screen
-            (( avail > SMOKE_MAXH )) && avail=$SMOKE_MAXH
-            (( hcfg < avail )) && avail=$hcfg
-            SRC_H[NSRC]=$avail
-            case $kind in
-                spark)  SRC_K[NSRC]=4 ;;
-                gsmoke) SRC_K[NSRC]=$(( avail > 4 ? avail : 4 )) ;;
-            esac
-            NSRC=$(( NSRC + 1 ))
-        done
-        local title=" linux_apps_setup_wizard v$VERSION " dashes
-        printf -v dashes '%*s' $(( (C - ${#title}) / 2 )) ''
-        dashes=${dashes// /-}
-        SEP_LINE=$'\e[90m'$dashes$'\e[97m'$title$'\e[90m'$dashes$'\e[0m'
-        if (( C < 40 )); then ui_header_line $(( C - 1 )); SEP_LINE=$REPLY; fi    # a narrow screen (phone): the title is shortened to fit
-    fi
+    HEADER_LINE=""; ART_LAST=-1                         # -1: nothing of the picture is on screen yet
     if [[ $LAYOUT == side ]]; then ui_header_line "$LP_W"; HEADER_LINE=$REPLY; fi
-}
-
-# What is on screen at (row, col) without any smoke on it  ->  REPLY
-ui_bg_cell() {
-    local sr=$(( $1 - ART_TOP )) sc=$(( $2 - ART_X - 1 ))
-    REPLY=" "
-    if [[ $SCENE != none ]] && (( sr >= 0 && sr < SC_H && sc >= 0 && sc < SC_W )); then
-        REPLY=${CELLS[sr * SC_W + sc]}                     # the copy of what is on screen that is kept up to date
-    fi
 }
 
 # Everything we draw goes out in small self-contained pieces: save cursor ... draw ... restore cursor
@@ -576,38 +448,26 @@ ui_draw_bar() {
     fi
 }
 
-# Draw the parts that do not move: the scene, the separator, the bar, and set the scroll region
+# Draw the parts that do not move, and set the scroll region (plain layout)
 ui_draw_static() {
     [[ $LAYOUT == side ]] && { ui_draw_static_side "$1"; return; }
-    local i
     printf '\e[0m\e[r\e[2J\e[?25l' >&4
-    if [[ $SCENE != none ]]; then
-        ui_begin
-        for (( i = 0; i < SC_H; i++ )); do
-            ui_add "${ESC}[$(( ART_TOP + i ));$(( ART_X + 1 ))H${BG_OUT[i]}"
-        done
-        ui_add "${ESC}[${ANIM_ROWS};1H${SEP_LINE}"
-        ui_end
-    fi
     ui_draw_bar force
     printf '\e[%d;%dr\e[%d;1H' "$REGION_TOP" "$REGION_BOT" "$REGION_TOP" >&4   # output scrolls in here
 }
 
-# Side by side: title, divider, the picture, the progress bar. "full" clears the whole screen first (only at the start; when
-# the window is resized the output panel and this process each redraw their own part, so nothing is cleared that the other
-# one has just drawn).
+# Side by side: title, divider, a clean right half, the progress bar. "full" clears the whole screen first (only at the start;
+# when the window is resized the output panel and this process each redraw their own part, so nothing is cleared that the
+# other one has just drawn). The picture itself is drawn by ui_tick.
 ui_draw_static_side() {
     local mode=$1 i row
     [[ $mode == full ]] && printf '\e[0m\e[r\e[2J\e[?25l' >&4
     ui_begin
     ui_add "${ESC}[1;1H${HEADER_LINE}"
-    if [[ $SCENE != none ]]; then
+    if [[ $ART_NAME != none ]]; then
         printf -v row '%*s' "$RP_W" ''
         for (( i = 1; i < L; i++ )); do                 # the divider, and a clean right half for the picture
             ui_add "${ESC}[${i};$(( LP_W + 1 ))H${ESC}[90m│${ESC}[0m${row}"
-        done
-        for (( i = 0; i < SC_H; i++ )); do
-            ui_add "${ESC}[$(( ART_TOP + i ));$(( ART_X + 1 ))H${BG_OUT[i]}"
         done
     fi
     ui_end
@@ -615,86 +475,18 @@ ui_draw_static_side() {
     printf '\e[1;1H' >&4      # the real cursor waits in the corner: a stray prompt (sudo) lands there and can never scroll the screen
 }
 
-# Draw one character of smoke / spark at (row, col) and remember it, so the next frame can erase it
-#   ui_plot <row> <col> <glyph> <colour code>
-ui_plot() {
-    (( $1 < AREA_R0 || $1 > AREA_R1 || $2 < AREA_C0 || $2 > AREA_C1 )) && return
-    PREV_R[NPREV]=$1; PREV_C[NPREV]=$2; NPREV=$(( NPREV + 1 ))
-    ui_add "${ESC}[${1};${2}H${4}${3}${ESC}[0m"
-}
-
-# One animation frame
+# One screen update: draws the picture once (a screen update that finds it on screen does nothing) Only the rows that differ from the last picture are drawn.
 ui_tick() {
-    local t=$1 i f idx r s k K life age h sway dx frac ch c hmax rr cc sgr src dst
-    [[ $SCENE == none ]] && return
-    # 1. take last frame's smoke away (put back what was underneath)
-    if (( NPREV > 0 )); then
-        ui_begin
-        for (( i = 0; i < NPREV; i++ )); do
-            ui_bg_cell "${PREV_R[i]}" "${PREV_C[i]}"
-            ui_add "${ESC}[${PREV_R[i]};${PREV_C[i]}H${REPLY}"
-        done
-        ui_end
-        NPREV=0
-    fi
-    # 2. redraw the pieces whose picture changed (stirring, flames, glowing pipe)
-    for (( idx = 0; idx < NSPR; idx++ )); do
-        if [[ ${SPR_MODE[idx]} == rand ]]; then
-            f=${SPR_LAST[idx]}
-            if (( f < 0 || t % SPR_PER[idx] == 0 )); then
-                f=$(( RANDOM % SPR_N[idx] ))
-                (( f == SPR_LAST[idx] )) && f=$(( (f + 1) % SPR_N[idx] ))
-            fi
-        else
-            f=$(( t / SPR_PER[idx] % SPR_N[idx] ))
-        fi
-        if (( f != SPR_LAST[idx] )); then
-            SPR_LAST[idx]=$f
-            ui_begin
-            for (( r = 0; r < SPR_H[idx]; r++ )); do
-                ui_add "${ESC}[$(( ART_TOP + SPR_R[idx] + r ));$(( ART_X + 1 + SPR_C[idx] ))H${SPR_OUT[SPR_OFF[idx] + f * SPR_H[idx] + r]}"
-            done
-            ui_end
-            if (( SPR_PIX[idx] && SPR_SYNC[idx] )); then   # keep the "what is on screen" copy up to date
-                for (( r = 0; r < SPR_H[idx]; r++ )); do
-                    dst=$(( (SPR_R[idx] + r) * SC_W + SPR_C[idx] ))
-                    src=$(( SPR_COFF[idx] + (f * SPR_H[idx] + r) * SPR_W[idx] ))
-                    for (( c = 0; c < SPR_W[idx]; c++ )); do CELLS[dst + c]=${SPR_CELL[src + c]}; done
-                done
-            fi
-        fi
-    done
-    # 3. smoke rises from the cauldron, sparks fly up
+    local f r prev=$ART_LAST row
+    [[ $ART_NAME == none ]] && return 0
+    f=$(( $1 % ART_N ))
+    (( f == prev )) && return 0
+    ART_LAST=$f
     ui_begin
-    for (( s = 0; s < NSRC; s++ )); do
-        hmax=${SRC_H[s]}; K=${SRC_K[s]}
-        (( hmax < 1 )) && continue
-        case ${SRC_KIND[s]} in spark) life=8 ;; *) life=$(( hmax * 3 )) ;; esac
-        for (( k = 0; k < K; k++ )); do
-            age=$(( (t + k * life / K + s * 5) % life ))
-            h=$(( age * hmax / life ))
-            sway=${WOBBLE[(age / 2 + k * 3 + s * 4) % 16]}
-            frac=$(( age * 100 / life ))
-            case ${SRC_KIND[s]} in
-                gsmoke)                                     # green magic smoke: dense and bright, then thin and dark
-                    dx=$(( sway * (h + 3) / 4 + SRC_DRIFT[s] * h / 2 ))
-                    ch=${SMOKE_GLYPHS[frac * 4 / 100]}
-                    sgr="${ESC}[38;5;${GREEN_SMOKE[frac * 7 / 100]}m" ;;
-                spark)                                      # glowing sparks
-                    dx=$(( ((k * 7 + age * 3) % 9) - 4 ))
-                    ch=${SPARK_GLYPHS[frac * 3 / 100]}
-                    sgr="${ESC}[38;5;${SPARK_COLORS[frac * 3 / 100]}m" ;;
-            esac
-            rr=$(( SRC_R[s] - h )); cc=$(( SRC_C[s] + dx ))
-            if [[ ${SRC_KIND[s]} == gsmoke ]]; then         # a puff: wide and dense when fresh, small and thin when old
-                if   (( frac < 30 )); then ui_plot "$rr" $(( cc - 1 )) "▒" "$sgr"; ui_plot "$rr" "$cc" "▓" "$sgr"; ui_plot "$rr" $(( cc + 1 )) "▒" "$sgr"
-                elif (( frac < 60 )); then ui_plot "$rr" "$cc" "▒" "$sgr"; ui_plot "$rr" $(( cc + 1 )) "░" "$sgr"
-                else ui_plot "$rr" "$cc" "$ch" "$sgr"
-                fi
-            else
-                ui_plot "$rr" "$cc" "$ch" "$sgr"
-            fi
-        done
+    for (( r = 0; r < ART_H; r++ )); do
+        row=${ART_ROWS[f * ART_H + r]}
+        if (( prev >= 0 )) && [[ $row == "${ART_ROWS[prev * ART_H + r]}" ]]; then continue; fi
+        ui_add "${ESC}[$(( ART_ROW0 + r ));${ART_COL0}H${row}"
     done
     ui_end
 }
@@ -702,7 +494,7 @@ ui_tick() {
 # ---- the output panel of the side-by-side layout ----
 # A terminal can only scroll whole rows, never just the left columns. So in this layout everything the commands print
 # comes through a pipe to THIS process: it saves it in the log, cuts it into lines, wraps them to the panel width and
-# draws them itself. (In the stacked layout the terminal scrolls the output and "tee" only copies it to the log.)
+# draws them itself. (Without the picture the terminal scrolls the output itself and "tee" only copies it to the log.)
 
 # Keep the text and the colours of a line, drop every other control sequence and control character, turn tabs into spaces  ->  REPLY
 ui_panel_clean() {
@@ -885,9 +677,12 @@ ui_restore_terminal() {
     printf '\e[0m\e[r\e[?25h\e[%d;1H\n' "$L" >&4
 }
 
-# When the script ends the cauldron settles: the still picture again, without the smoke (side-by-side layout)
+# When the script ends the picture is drawn once more (a resize may have wiped it) (side-by-side layout)
 ui_final_frame() {
-    [[ $LAYOUT == side && $SCENE != none ]] && ui_draw_static_side resize
+    [[ $LAYOUT == side && $ART_NAME != none ]] || return 0
+    ui_draw_static_side resize
+    ART_LAST=-1
+    ui_tick 0
 }
 
 # Runs in the background: draws a frame every TICK seconds until the main script is gone
@@ -959,8 +754,9 @@ ui_start() {
     APT_ENV=(env DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none)   # no full-screen dialogs
     APT_FLAGS=(-o APT::Cmd::Disable-Script-Warning=true -o Dpkg::Progress-Fancy=0
                -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)   # a changed config file: keep the current one
-    LAYOUT=stacked
-    if [[ -z $STACKED_ONLY ]] && ui_side_fits; then LAYOUT=side; fi
+    ui_pick_picture
+    LAYOUT=plain
+    ui_side_fits && LAYOUT=side
     ui_layout
     ui_load_scene
     printf '%s|%s|%s\n' 0 "$TOTAL_TASKS" "Starting..." > "$UI_DIR/state"
@@ -999,1451 +795,955 @@ ui_stop() {
     exec 4>&-
 }
 
-# ---- the scenes: pixel art for UTF-8 + 256 colour terminals (38+ lines: big, 30+ lines: compact) ----
-# picture = rows of colour letters (see PIXPAL), sprites = the moving parts
-scene_pixlarge() {
-    SC_W=72 SC_H=18
-    # the picture: 2 rows of the text below = 1 row of the terminal; letters are colours (see PIXPAL), . = nothing
-    SC_PIX=$(cat <<'EOF'
-....nnnn...................L............................................
-...njffjn............LLLLLLFL...........................................
-..njf..njn..........LFFFFLFFFLL.........................................
-..nf....nf........LLFFFFFLCCCFC.........................................
-..njnjmnjf.......LFFFFFFFFFC.LFL........................................
-...njnnjf........LFFFFFFFFFFLLCC........................................
-....nfff........LFFFFFFFFFFFC...........................................
-....jm..........LFFFFFFFFFFFC...........................................
-....jm..........LFFFFFFFFFFFC...........................................
-....jm.........LAAAAAAAAAAAACL......njnxxxx.............................
-....jm.g...LLCCnnnnnnnnnnnnnnGCCLL..njnrrrr.............................
-.....jm......LLGGGGGGGGGGGGGGGLL..LLnjnrrrrrg...........................
-.....jm........LLLLLLLLLLLLLLL...LEEnjnrrrrrmg..........................
-.....jm........KNNNNNSorrrQQQQ..LEEEnjnrrorrmjRRRRRRRRRRR...............
-.....jm.......KNNNNNNSorrrrArrrkrEEEnjnooorgjmgcccccccccccRRRRRR........
-....gjm.......KNNNNNNNoorrrrrrroEEEEBBdddkkgjjmgeeheeeddddccccccRR......
-.....jm.......KNNNNNNNOorTTTTTTEEEEBddeeeekkgjmjlllleeeeededdddcccRR....
-....jm.g......KNNNNNNNOorrrrxSTEEEBddddddleeegjmgeeeeedddedddddcccIIPPP.
-....jm........KNNNNNNOSSSSSSSSSTEBccpdeddddddhjjjhddddddddccccccII.PJFJP
-..u.jm......CEKNNNNNNOSSMSSSSSpTBIIIIcccccccccljlcccccccccIIIIIIDDLPF.PF
-..y.jm....CEEKEKNNNNNOSSSSSSMSSTDHDFDDRIIIIIIIIeIIIIIIIIIDDDDDDDDDPF...P
-..zzgm....CEEKEKNNNNNNOMSSMSSSpFDHFHDDDDDDDDDDDDDDDDDDDDDDDDDDDDDEPF...P
-..zs.mrrrCCEEKEKNNNNNSOSSSSSSSTDDHFDDDDDDDDDEDDEDDDEDDDDDEDDDDDDDDPF...P
-..zz.jrrrCCEKEEKNNNNNSOSSSSMSSTHDHEDDDDDDDDDDDEDDDDDDDDEDEDDDDDDDDPF...P
-..zs.jrorCEEKEEGKNNNNSOSSMSSSpTDDDDDEDEDDDEDDDDDDDDDDDDDDDDDEDDDDDIPP.PF
-..zz.jm.CCEEKEEGEKNNNSEOSSSSSTDEDEEDDDDDDDDDDDDDDEDDDDDDDDDDDDDDDDIPJPJF
-..zz.jm.CEEEECGEEKNSEEEOMSSSSTjDDDDDDDDDEDDDDDEDDEDDDqDDDDDDDDEDDI..PFu.
-..zz.jmCEGEEGCEEGGSEEEECOSSST.LIDDDEEDDDDDDDDDDDDDEDtqDDDDDDDDDII.....y.
-.bbbbbbbbbEEECEGEECEEEECOSMST...LIDDDDfqDDEDDjDDDmfDvtDDDDDjDIq.......zz
-.bnnnnnnnbEGECEEEECEGEGCEOSTK.....LIIDvqDDmqmjjjjjjtyvqDEDqII.vq......zz
-.bbbbbbbbbEEECEEEECEEEECEOSTjy..yq..mmyvqmyqjgggyqgvyvvjjjqyjqyv......zs
-.aaaaaaaaaEEECGEEECEEEECEETmEmyjyymmjvyyvjyyqgggyygvyyvgggqyyvyyvjjj..zz
-iiiiiiiiiiiEECGEEECEEEECEETEmKyyyyvjtyyyvyyyvffyyyvyyyvgggyyyyyyvggf..zz
-ixxxxxxxxxiEECEEEECEEEECEEEmEmvvvvvjvvvvvvvvv.vvvvvvvvvtfvvvvvvvvtgf..zs
-iiiiiiiiiiiIIIIIIIIIIIIIIImImImtttttttttttttttttttttttttttttttttttjjjfzz
-fffffffffffIIIIIIIIIIIIIIIIIIIIqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqffffzz
+# ----------------------------------------------------------------------------
+# WIZARD ART - the pictures of the animation (generated, do not edit by hand)
+# ----------------------------------------------------------------------------
+# BEGIN WIZARD ART (written by tools/render_wizard_art.py, do not edit by hand)
+wizard_art_data() {    # wizard_art_data <picture number> <size>: gzip + base64
+    case $1:$2 in
+        0:40) cat <<'EOF'   # laptop, 40 x 40 pixels
+H4sIAAAAAAAC/01VS3uyPBDd8yvYd2EC4bZUq6ggd2jrDvxECILcROXXfxO0fd70ac0hZ84MJzOWIF5APOZlwglY5QWR8AKReEEi
+HNZgjwV4pvBYEgHDHsEzUQAscFiReKxpvCBoLywDVhXAmMdEBgzPgSNg9MKEAGaaIo8x4jDTlUXQlN4Y4iTgaIAR5BNUiINcqvjC
+UMukoaq8rHAYQbjIJN8QsgjipAhQlUETfqXpUCVMYVKTEServMZitQnIPDsVphNJ5BUoGhwBQBReEVhl8MYaR8AjVhfzQ+UgFpQ1
+zMzhRImXBF6dnOIEmYd3UNEfEJmKIMqcQHgJ8yqegIh4ov2egKHguSL+0ojKq+pLAIDyd4KnGOUF0BQjv4DGs7d5n4g8Qf/GAJB+
+Y4D2DwBzWB6JEyReFHlJeQE4kXhZmADWJqD8AQK98gIKDzf4FmCAMId+AdyC+AfAXPwCMg+3/AsUBqS3AOHBE0l7VQC5VV5CvzEM
+vCuQJvCOgY/JLWhbpgYvK2ovQCaa/AcIu6IJiIxG3idT9/8KQBtMNgiiyEEXQEHyew+iry3cJ4uAEeDgmJ8mRuBgw+hsi3jWhtCF
+rx1iu6aibVV2fd/RE0X43lKaZRQJsFCPcN9WWLxjjLn2QqtyIpanc4vxvaE0T8JOgpHqq+qOHxjXdffg+rYt6bXpGDGrEEZN9eUY
+um51IsZdSTuYR2jcO9e2/a2kddt31emU90BEoWut5vOdCOOGIBlIw9hwddM012vdtu0lO+UtQnh0bVufz+eWiKC2voYS+jvm6rZp
+6bWGIuvsdKpRLwVuYIPifOE/ult3b3FLy7rhqqrraF7fW9RlSZZTnLoHx9wsgLinVdO3nVjTPM+5tqy7Mi/BivacJGepdz1nv1uv
+FvOlEdVlC/a0VVVWXNfUPc2vCKFH9hONSuw4tr1bLxfzTzPJ87JDQv+49y3XlVVPsxKI9XlUVBI6rgtEEDTNJDll5w6Xzf0OPl6a
++5URLz2RiTz6luvuNuvlfGMaQZLk5+uDlm3fc7euR2VOUV+MgyTJsWW7+zWszd7YAvGU3x45pdWF67oOiFehKIphkJ+u5bj2erdb
+7Pam4QHx1PTnPD+X3K3pbmX2uBdpPD7J6Owt21xBjbppsNTJqWt+2Ad7mcc1E9I0jUaZpKZpmdvder1cmduNnwOlYX+SBOy5oGtf
+pEUcE/npGYZp7PZg42JnbNxbckrqNxEcveFLDMSUyINrbA1jBbTFYrXVbejR7JG9FbsaDWEaA5cQ3zO32+3qc8mY+maf0/KnOzHe
+D9f1jRQFl+iSDnJhOxt9q68+GW/xuTGSHNqsorQsS+7RYTkInmFREDW1zc0GMrPUy8/VdhvcTiXKKLtsDt0lKfCk8DkoSuSZG8is
+ryD1cvm5Nb0bzR80LxtacUhQhtARIumpET+09Yk48T63jpXT6nFKMlpS7iEpaeQlZyKrZz+wQFGHIpfwszIdI8/qB7M7y+ArRi7S
+KDgrihz5PhA3G13/hLXQt3vDybMuO003I8iy9Ix/EllTBt+3wUdgroC4XIH38N518vJRkMdeegbFOPu4h6FrmPstEIEJPF03Qlwm
+QRD4ITcqY1wcvCBVnmkU+6bjTJJLsHGzWul7a7/fW5blc5IypkMYBr7k+9EzdPZwOYZh247jen4QhuHX13+na10DkYxREEWR5Fp+
+HN89z9oYNqX0SI/H7+PvOsM/RUXpLyPMgOc5MFjmzoL++v76+p5+vyduw74NNVX9mKmzwYFqLNvQl8ut8z2tr1MQTaI0dG3uA4ha
+UcyG0HdgriyY1Ll/fDG384Dtjt/L+RyIiqI+B7VwXd+NRgdGdR3Qw/fh+zta76aI2x6+YDjtA4jKqCqhA93oeDBa+8vheDzAOv7H
+qjz+gKlr7uPjQ1HHUVM0OQodfQHWRYxzOH4fDl8HJmivDc9nRFUp4pGMRRSD3ufcvBzS9PBaaZFeguVirevcbAZVPsO4KKIo9Ddu
+vLNh0mDGnyMhQxyH6XZhRJbBFGcaGaJwCAdS7A2rhRbWNHg608YIzGXcdBBeRJnE8RDL8hB6jh8GqQZpVHkswsDzvPQ5wHoR4Rrl
+AuZ/HFLI7/vPGfCGMQ1juK5iBuXNuP8B8azsd8wJAAA=
 EOF
-)
-    # paddle swirling in the glowing pot
-    ui_add_psprite 4 28 2 seq "$(cat <<'EOF'
-C.....................................
-CL......njnxxxx.......................
-nGCCLL..njnrrrr.......................
-GGLL..LLnjnrrrrrg.....................
-LL...LEEnjnrrrrrmg....................
-QQ..LEEEnjnrrorrmjRRRRRRRRRRR.........
-rrrkrEEEnjnooorgjmgcccccccccccRRRRRR..
-rrroEEEEBBdddkkgjjmgeeheeeddddccccccRR
-TTTEEEEBddeeeekkgjmjlllleeeeededdddccc
-xSTEEEBddddddleeegjmgeeeeedddedddddccc
-SSSTEBccpdeddddddhjjjhddddddddccccccII
-SSpTBIIIIcccccccccljlcccccccccIIIIIIDD
-MSSTDHDFDDRIIIIIIIIeIIIIIIIIIDDDDDDDDD
-SSpFDHFHDDDDDDDDDDDDDDDDDDDDDDDDDDDDDE
---
-C.....................................
-CL......njnxxxx.......................
-nGCCLL..njnrrrr.......................
-GGLL..LLnjnrrrrrg.....................
-LL...LEEnjnrrrrrmg....................
-QQ..LEEEnjnrrorrjmgRRRRRRRRRR.........
-rrrkrEEEnjnooorgjjmmccccccccccRRRRRR..
-rrroEEEEBBdddkkegjjjmgeeeeddddccccccRR
-TTTEEEEBddeehekkllgjjmglppeeeddddddccc
-xSTEEEBddddddeeeeeegjjmgeedddddddddccc
-SSSTEBcccdddddddddddhjjjhdddddccccccII
-SSpTBIIIIccccccccccccljlccccccIIIIIIDD
-MSSTDHDFDDRIIIIIIIIIIIeIIIIIIDDDDDDDDD
-SSpFDHFHDDDDDDDDDDDDDDDDDDDDDDDDDDDDDE
---
-C.....................................
-CL......njnxxxx.......................
-nGCCLL..njnrrrr.......................
-GGLL..LLnjnrrrrrg.....................
-LL...LEEnjnrrrrrmmg...................
-QQ..LEEEnjnrrorrjjmmRRRRRRRRR.........
-rrrkrEEEnjnooorcgjjjmgccccccccRRRRRR..
-rrroEEEEBBdddkkeegjjjmmgeeddddccccccRR
-TTTEEEEBddeeeekklllgjjjmmeeeeedddddccc
-xSTEEEBdddlddeeeeeeeegjjjmgddddddddccc
-SSSTEBcccddddddhddddddghjjjhddccccccII
-SSpTBIIIIcccccccccccccccljlcccIIIIIIDD
-MSSTDHDFDDRIIIIIIIIIIIIIIeIIIDDDDDDDDD
-SSpFDHFHDDDDDDDDDDDDDDDDDDDDDDDDDDDDDE
---
-C.....................................
-CL......njnxxxx.......................
-nGCCLL..njnrrrr.......................
-GGLL..LLnjnrrrrrm.....................
-LL...LEEnjnrrrrrgmm...................
-QQ..LEEEnjnrrorrjjgmmRRRRRRRR.........
-rrrkrEEEnjnooorcrjjjgmmcccccccRRRRRR..
-rrroEEEEBBdddkkeeeejjjgmmeddhdccccccRR
-TTTEEEEBldeeeekklllllljjjmmeeddddddccc
-xSTEEEBddddddeeeeeeeeeeejjjmmddddddccc
-SSSTEBcccdddddddddddddddddhjjdhcccccII
-SSpTBIIIIccccccccccccccccccljlIIIIIIDD
-MSSTDHDFDDRIIIIIIIIIIIIIIIIIeDDDDDDDDD
-SSpFDHFHDDDDDDDDDDDDDDDDDDDDDDDDDDDDDE
---
-C.....................................
-CL......njnxxxx.......................
-nGCCLL..njnrrrr.......................
-GGLL..LLnjnrrrrrg.....................
-LL...LEEnjnrrrrrmmg...................
-QQ..LEEEnjnrrorrjjmmRRRRRRRRR.........
-rrrkrEEEnjnooorcgjjjmgccccccccRRRRRR..
-rrroEEEEBBdldkkeegjjjmmgeeddddccccccRR
-TTTEEEEBddeeeekklllgjjjmmeeehddddddccc
-xSTEEEBddddddeeeeeheegjjjmgddddddddccc
-SSSTEBcccdddddddddddddghjjjhddccccccII
-SSpTBIIIIcccccccccccccccljlcccIIIIIIDD
-MSSTDHDFDDRIIIIIIIIIIIIIIeIIIDDDDDDDDD
-SSpFDHFHDDDDDDDDDDDDDDDDDDDDDDDDDDDDDE
---
-C.....................................
-CL......njnxxxx.......................
-nGCCLL..njnrrrr.......................
-GGLL..LLnjnrrrrrg.....................
-LL...LEEnjnrrrrrmg....................
-QQ..LEEEnjnrrorrjmgRRRRRRRRRR.........
-rrrkrEEEnjnooorgjjmmccccccccccRRRRRR..
-rrroEEEEBBdddkkegjjjmgeeeeddddccccccRR
-TTTEEEEBddeheekkllgjjmgleeeeeddddddccc
-xSTEEEBddddddeeeeeegjjmghedddddddddccc
-SSSTEBcccddeddddddddhjjjhddpddccecccII
-SSpTBIIIIccccccccccccljlccccccIIIIIIDD
-MSSTDHDFDDRIIIIIIIIIIIeIIIIIIDDDDDDDDD
-SSpFDHFHDDDDDDDDDDDDDDDDDDDDDDDDDDDDDE
+            ;;
+        0:64) cat <<'EOF'   # laptop, 64 x 64 pixels
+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
 EOF
-)"
-    # flames under the cauldron
-    ui_add_psprite 13 22 1 rand "$(cat <<'EOF'
-EOMSSSSTjDDDDDDDDDEDDDDDEDDEDDDqDDDDDDDDEDDI..PF
-ECOSSST.LIDDDEEDDDDDDDDDDDDDEDtqDDDDDDDDDII.....
-ECOSMST...LIDDDDfqDDEDDjDDDmfDvtDDDDDjDIq.......
-GCEOSTK.....LIIDvqDDmqmjjjjjjtyvqDEDqII.vq......
-ECEOSTjy..yq..mmyvqmyqjgggyqgvyvvjjjqyjqyv......
-ECEETmEmyjyymmjvyyvjyyqgggyygvyyvgggqyyvyyvjjj..
-ECEETEmKyyyyvjtyyyvyyyvffyyyvyyyvgggyyyyyyvggf..
-ECEEEmEmvvvvvjvvvvvvvvv.vvvvvvvvvtfvvvvvvvvtgf..
-IIIImImImtttttttttttttttttttttttttttttttttttjjjf
-IIIIIIIIIqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqffff
---
-EOMSSSSTjDDDDDDDDDEDDDqDEDDEDDDDDqDDDDDDEDDI..PF
-ECOSSST.LIDDDEEDDDDDDtqDDDDDEDDDtqDDDDDDDII.....
-ECOSMST...LIDDDDfDDDtvqjDDDqfDDtvqDDDqDII.......
-GCEOSTK.....LIIDqfDDyvtjjjvqjjjyvtEDIvq.........
-ECEOSTj...y...mmqymvyvvgggyvqgvyvvjjqyv.y.......
-ECEETmEmmjyymmjjqyyvyyvggvyyvgvyyvggvyyvyyjjjj..
-ECEETEmKjyyyvjjjyyyyyyvftyyyvvyyyvgtyyyyyyvggf..
-ECEEEmEmvvvvvjjvvvvvvvvtvvvvvvvvvvtvvvvvvvvggf..
-IIIImImImtttttttttttttttttttttttttttttttttttjjjf
-IIIIIIIIIqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqffff
---
-EOMSSSSTjDDDDDDDDDEDDDDDEDDEqDDDDDDDDDDDEDDI..PF
-ECOSSST.LIDDDEEDDDDDDDDDDDDtqDDDDDDDDDqDDII.....
-ECOSMST...LIDDDDfDDqEDDjDDtvqDDDDDDDDtqII.......
-GCEOSTK.....LIIDjfvqmmmjjjyvtjjqDDEDIvt..q......
-ECEOSTjy...ytqmmmyvqqtyggvyvvgyqjjjjtyvq.qy.....
-ECEETmEmyqjyyqjjvyyvjvyygvyyvgyyqgggvyyvxqyyjj..
-ECEETEmKyvyyyvjtyyyvjyyyvyyyvyyyvggtyyyvnyyyvf..
-ECEEEmEmvvvvvvjvvvvvvvvvvvvvvvvvvffvvvvvvvvvvf..
-IIIImImImtttttttttttttttttttttttttttttttttttttjf
-IIIIIIIIIqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqff
---
-EOMSSSSTjDDDDDDDDDEDDDDDEDDEDDDqDDDDDDDDEDDI..PF
-ECOSSST.LIDDDEEDDDDDDDqDDDDDEDDtDDDDDDDDDII.....
-ECOSMST...LIDDDDfDDDEDtjDDDmfDDvtDDDDjDII.......
-GCEOSTK...q.LIIDjfDDmmvtjjjjjjtyvDEDIII.........
-ECEOSTj...qy..mymmmmjtyvgytqggvyvvjyjjj.y.......
-ECEETmEmmjqyyqvyyjjjjvyyvyyqggvyyvgyygjjyyjjjj..
-ECEETEmKvnyyyvyyyvjjtyyyyyyvfvyyyvyyyvnyyyvggf..
-ECEEEmEmvvvvvvvvvvffvvvvvvvv.vvvvvvvvvvvvvvggf..
-IIIImImImtttttttttttttttttttttttttttttttttttjjjf
-IIIIIIIIIqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqffff
---
-EOMSSSSTjDDDDDDDDDEDDDDDEDqEDDDDqDDDDDDDEDDI..PF
-ECOSSST.LIDDDEEDDDDDDDDDDtqDEDDtqDDDDDDDDII.....
-ECOSMST...LqDDDDfDDDEDDjDvtmfDtvqDDDDjDII.......
-GCEOSTK...vqLIIDjfDDqmmjtyvqjjyvtDEDIII.q.......
-ECEOSTjq..yvq.mqtymmyqjgvyvvgvyvvjqyjjj.qy......
-ECEETmEmmvyyvmjjvyyqyyjgvyyvgvyyvgqyygjjqyyjjj..
-ECEETEmKvyyyvjjjyyyyyyvvyyyvvyyyvgyyyvnnyyyvgf..
-ECEEEmEmvvvvvtjvvvvvvvvvvvvvvvvvvvvvvvnvvvvvgf..
-IIIImImImttttttttttttttttttttttttttttttttttttjjf
-IIIIIIIIIqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqfff
---
-EOMSSSSTjDDDDDDDDDEDDDDDEDDEDDDDDDDDDDDDEDDI..PF
-ECOSSST.LIDDDEEDDDDDDDqDDqDDEDDqDDDqDDDDDII.....
-ECOSMST...LIDDDDfDDDEDtjDtDmfDtqDDDqtjDII.......
-GCEOSTK.....LIIDjfDDmmvtjvtjjjvtDDEDvtI.........
-ECEOSTj.qty...mmmytqjtyvtyvggtyvqjjjvyt...y.....
-ECEETmEmmvyymmjjjyyqjvyyvyyvgvyyvgggvyyvxjyyqj..
-ECEETEmKjyyyvjjjyyyvtyyyyyyvtyyyvggtyyyvnyyyvf..
-ECEEEmEmvvvvvjjvvvvvvvvvvvvvvvvvvtfvvvvvvvvvvf..
-IIIImImImtttttttttttttttttttttttttttttttttttttjf
-IIIIIIIIIqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqff
+            ;;
+        0:84) cat <<'EOF'   # laptop, 84 x 84 pixels
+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
+x1YphcjcBP0fU3LTdUsfAAA=
 EOF
-)" 0
-    # left candle flame
-    ui_add_psprite 9 0 3 seq "$(cat <<'EOF'
-....
-..u.
-..y.
-..zz
---
-....
-..y.
-..u.
-..zz
---
-....
-..t.
-..w.
-..zz
+            ;;
+        0:104) cat <<'EOF'   # laptop, 104 x 104 pixels
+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
+p97/AUq4/e8RLgAA
 EOF
-)" 0
-    # right candle flame
-    ui_add_psprite 12 70 3 seq "$(cat <<'EOF'
-PF
-JF
-t.
-w.
---
-PF
-JF
-y.
-u.
---
-PF
-JF
-u.
-y.
+            ;;
+        1:40) cat <<'EOF'   # ak, 40 x 40 pixels
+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
+2rK6A5ZVAPY1LtNjec/qUhH+AyKbxrGuCQAA
 EOF
-)" 0
-    # smoke / sparks: scene-row scene-col drift height kind
-    SC_SOURCES=("5 46 -1 99 gsmoke" "5 51 -1 99 gsmoke" "5 56 0 99 gsmoke" "5 61 1 99 gsmoke" "6 50 0 8 spark")
+            ;;
+        1:64) cat <<'EOF'   # ak, 64 x 64 pixels
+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
+EOF
+            ;;
+        1:84) cat <<'EOF'   # ak, 84 x 84 pixels
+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
+EOF
+            ;;
+        1:104) cat <<'EOF'   # ak, 104 x 104 pixels
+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
+IMOlXxEIOm0DB0u73v8AfvQ6aeYtAAA=
+EOF
+            ;;
+        2:40) cat <<'EOF'   # white, 40 x 40 pixels
+H4sIAAAAAAAC/0WWy5qCOBCF9zyFexdCBBKW3V5R1G4VBXcoigoiCgr49HMq9Mzkk9ZD/pyqpEpsXW0xtaW1TF1hXdFiRre5uhq0
+0WL632UYCmO4r5tyXrOgNR0ctM4bTfOM44KnAT8Ncxq0KlqaEAqYRjOzpRkMGrxqNZfU5GOBpRgatEbrWhpHHENVmKrjMxiT4T7m
+Bd455k3koxuKZmLeopha429SXLVZQ/P0zg3MIZ6OfEwuvWk9aabCh9YYKq1TyEvGwv6l5jRvkXeznrxNxNKxRtehaQ4MzhEXeKvx
+6vL/tQ7NrD+tNizTGk37kPEEnalCcTRTlZ6N/stNnrmpaDrtmzy1RsvY0EzWTKH7jcZ9FeeBdTIXpjea3umezhptYp9UG418/uJL
+DR8V541+0Lr4THWn/ZImD01t5onXDPJqoR3k1qTUpKRTVHkLhyonKSejhfKSYpQVl5GZ3lVoB5qGzNU/jYgatSnTGq2aMguyZzoy
+l6zVQgM1UsilgktzKqvK5TZoFnfleviZKCo2hJREV6LwQ5OipwxLJgGWNybIDG3JKR9VsSjrljAIaz5Qi2ICHYGmtSwp0F7UEaom
+FYWHscn/dUAnorisaylCoyg0A4EicJkPCQs5mi35fRSKoZPgqhToU4O3qBNRKcx0kQAJQ5nNxoPhAC/8GXwPvr96vS85er3e+PV6
+Ws8H241mM2U2HtpDezIZYkj462/0+l879nhZT/aazwAO7Ik9ORz8xYT4hT0c/g+enuzEOW9Ax3Hs89nbrheTyXS6OQ/twV/gfo89
++A7cY0bgYjEJbt7WXS6Xv9Pp1Ats+1uC/d6In7p7iz9PElwtJskt2rrubzM8ezL8M5yxFztZ/LEfzUYjgKsqjUEuCVsuPYcsCezP
+Txyb4Q/7qw9wsToYaew1HIEb2xk24O5knRhnp0GvP0KO/lXUBC4bdutNVmTZ7/dPJ2tnMXU3wkCOfgHHyHNdd7Ocrr0omqwmAwJH
+j4e1t3CKxAEMKlGpWpV42+35YwhROg6208deACLyY04cwP2n0zaKQjeibVqX59RYORMbgXs//GmxN3/OidspfqB1hJadi3bkRmW7
+XZc+SjDAZrj5Yu/Hm9Mxnt6Kv6raom1mHxG5XpwkcR0AHH/15qIs1XvghL49P7254juIWsZeqsdLdxt5UXpwFhT7KG6ph6NAuVZv
+tCaBZR2f0zLC3U0U3c7OwrFH/UKPcS+u4+123e0itJPrtxvANN5u3F/XSxMH9R+OjE+p6/oHW4237/e7cUzj+FPWZy/auF6dLhaO
+M7RFXX5Q2l+vjtwHR+hJLiqEFp1Old6Qo14sfhxnHIjSQ0MtkeN2mVuWsprchV6ft4lof1LPi2P9468WCzuvb9Fm4yXn7Xr5u2l3
+AIZCfM7nQ3jJr4HvATysV6tFEd3iWhedNnpwOV2aysoJVFGdD9fkmiTX6xllBL8KjLoWul7GN2qt36mLfvSvRhFcdUP/1HpdJZWR
+HfxVJuqPuMWRK3uPQN/xQ/USpHV9i7H8UxVaHgZ+UZfAUID1eum62BCBx3t4SdM0SRJwAIvLIThH5S0ta8MocRLLqTsl8JKFyI/A
+JK2KvKouYYizFsbnk0b43v1u3PVAOmaXyzXPrudrkhYY1TU8tI1t7G422816s/514yHAxSrM7pfwcqWR5xnI6/XFtG0cIeeqKG5u
+6n8PsOuFBI8XQrMizyo1Uy08o/ADaRjtDtpax6MG/egE2fUYXjDul0xVc+xGtawu+9R1XSZmp90JvhvQv1+OMLwf7/d7odEw+b9g
+em53BD27lACxj2F4J8dLluWVSYPz/8Ck44+HDej4e6R5vWfg8sIUpgD2Zh9dRxVuiTH+sQEe8PDx93RCFwKzHN9Yk3ffb87UqiiT
+5LMf7+ZD6ThZ7O9ZGIZ5RsMU7TbvdvHqsufjFRi2vfsZD5UAfe8El+wQHFChMMvw70bbejN40jhW6nC+29ljODrOwj+iakEYXrCi
+0Mw2nhAAT6cTCzrHwc9uN2nA1Q/6IsBRZkF4z02tLS0fp9ObOfluCHA+pgep7fgrdFaA6gTB/aJVWmc3P9F4v+kH4Mff/fwo2f14
+PL4ej9fj+VJfea7mOO/247nHr8GLseN+v38+X8+X8g/St7maOgoAAA==
+EOF
+            ;;
+        2:64) cat <<'EOF'   # white, 64 x 64 pixels
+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
+zfYsXhIUAAA=
+EOF
+            ;;
+        2:84) cat <<'EOF'   # white, 84 x 84 pixels
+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
+HCYD6/+x9P/j+uB/AMDTkiK4HwAA
+EOF
+            ;;
+        2:104) cat <<'EOF'   # white, 104 x 104 pixels
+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
+De1n8Ojfs//zGwv/D0V0p1V+LgAA
+EOF
+            ;;
+        3:40) cat <<'EOF'   # dj, 40 x 40 pixels
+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
+EOF
+            ;;
+        3:64) cat <<'EOF'   # dj, 64 x 64 pixels
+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
+lEUgX3AEoCKQ/gdce+rXmxMAAA==
+EOF
+            ;;
+        3:84) cat <<'EOF'   # dj, 84 x 84 pixels
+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
+EOF
+            ;;
+        3:104) cat <<'EOF'   # dj, 104 x 104 pixels
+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
+LgAA
+EOF
+            ;;
+    esac
 }
+WIZARD_ART_NAMES=(laptop ak white dj)
+WIZARD_ART_SIZES=(40 64 84 104)   # smallest first
+# END WIZARD ART
 
-scene_pixmed() {
-    SC_W=56 SC_H=14
-    SC_PIX=$(cat <<'EOF'
-...nnnn..............L..................................
-..njffjn........LLLLLFLL................................
-.nnf..nn......LLFFFFLFFLL...............................
-.nnfjmnf......LFFFFFFCCFC...............................
-..nnnnj......LFFFFFFFFLLC...............................
-...nff......LLFFFFFFFFC.................................
-...jm.......LLFFFFFFFFC.................................
-...jm.......LAAAAAAAAACL....njnxxx......................
-....mg...LLCnnnnnnnnnnGGCLLLnjnrrrr.....................
-....jm.....LGGGGGGGGGGGLL.LLnjnrrrrg....................
-....jm......LLLLLLLLLLLL.LEEnjnrrrrgRRRRRRRR............
-....jm.....KNNNNNSrrrArrrrEEnjnoorgmgcccccccccRRRR......
-....jm.....KNNNNNNorrrrrrEEEBdddkkgjmgeheeddddccccRRR...
-....jm.....KNNNNNNorTTTTTEEBddeeekejmjlleeeeeddddcccRPP.
-...jm......KNNNNNOSSSSSSSEBcpdeddddhjjjdddddddccccIIPJFJ
-.uujm...CEEKNNNNNOSSSSSSTBIIIcccccccljIccccccDIIIIDDPF.P
-.yzjm...CEEEKNNNNOSSSSSSSDHFDDDIIIIIDDIIIIIIDDDDDDDPP..P
-.zzzmrrCCEEEKNNNNOMSSSSSpDHFDDDDDDDDDDDDDDDDDDDDDDDPP..P
-.zzzjrrCCEKEKNNNNSSSSMSSTDHEDDDDDDDDEDDDDDDEDEDDDDDDP..P
-.zzsjroCEEKEGKNNNSSSSSSTDDDDEDDDDDDDDDDDDDDDDDDDDDDDIPPF
-.zzzjmCCEEEEEENNEEOSSSSTDDEDDDDDDDDDDDDDDDDDDDDDDDDIIJPJ
-.zzzjmCGEEGEEGSEEECOSSTLLDDDEDDDDDDDDDDEDtDDDDDDDII...yy
-.bbbbbbbEEEEEECEEECOSST..LIDDDqqDEDjDDjfDvDDDDjIIq....zz
-.bnnnnnbEEEEEECEEECEOTK..yLLIDvqDqqjjjjjyyqjjqIIvq....zz
-.bbbbbbbEEEEEECEEECEOTjyyyqmmyyvmyqgggygvyvjjqyjyvvjj.zz
-iiiiiiiiiEEGEECEEECEEEmKyyyvtyyyyyyffyyvyyvgggyyyyvgg.zz
-ixxxxxxxiEIEEECEEECEEmmmvvvtvvvvvvvtvvvvvvvttvvvvvttjjzz
-iiiiiiiiIIIIIIIIIIIIIIIImtttttttttttttttttttttttttttjjfz
-EOF
-)
-    # paddle swirling in the glowing pot
-    ui_add_psprite 3 22 2 seq "$(cat <<'EOF'
-C............................
-CL....njnxxx.................
-GGCLLLnjnrrrr................
-GLL.LLnjnrrrrg...............
-LL.LEEnjnrrrrgRRRRRRRR.......
-rrrrEEnjnoorgmgcccccccccRRRR.
-rrrEEEBdddkkgjmgeheeddddccccR
-TTTEEBddeeekejmjlleeeeeddddcc
-SSSEBcpdeddddhjjjdddddddccccI
-SSTBIIIcccccccljIccccccDIIIID
---
-C............................
-CL....njnxxx.................
-GGCLLLnjnrrrr................
-GLL.LLnjnrrrrg...............
-LL.LEEnjnrrrrggRRRRRRR.......
-rrrrEEnjnoorgjmmccccccccRRRR.
-rrrEEEBdddkkejjjmeeeddddccccR
-TTTEEBddedekelgjjglpeedddddcc
-SSSEBccdddddddddhjjhddddccccI
-SSTBIIIcccccccccIjIccccDIIIID
---
-C............................
-CL....njnxxx.................
-GGCLLLnjnrrrr................
-GLL.LLnjnrrrrm...............
-LL.LEEnjnrrrrmmmRRRRRR.......
-rrrrEEnjnoorcjjjmcccccccRRRR.
-rrrEEEBdddkkegjjjmmeddddccccR
-TTTEEBddeeekeleejjmmeeeddddcc
-SSSEBccdddddhddddghjjhddccccI
-SSTBIIIcccccccccccIllccDIIIID
---
-C............................
-CL....njnxxx.................
-GGCLLLnjnrrrr................
-GLL.LLnjnrrrrm...............
-LL.LEEnjnrrrrmmmmRRRRR.......
-rrrrEEnjnoorcjjjgmccccccRRRR.
-rrrEEEBdddkkeeljjgmmdeddccccR
-TTTEEBldeeekelllljjjmedddddcc
-SSSEBccdddddddddddddhjjdccccI
-SSTBIIIccccccccccccccljDIIIID
---
-C............................
-CL....njnxxx.................
-GGCLLLnjnrrrr................
-GLL.LLnjnrrrrm...............
-LL.LEEnjnrrrrmmmRRRRRR.......
-rrrrEEnjnoorcjjjmcccccccRRRR.
-rrrEEEBdeekkegjjjmmeddddccccR
-TTTEEBddeeekellejjmmeddddddcc
-SSSEBccddddddddddghjjhddccccI
-SSTBIIIcccccccccccIllccDIIIID
---
-C............................
-CL....njnxxx.................
-GGCLLLnjnrrrr................
-GLL.LLnjnrrrrg...............
-LL.LEEnjnrrrrggRRRRRRR.......
-rrrrEEnjnoorgjmmccccccccRRRR.
-rrrEEEBdddkkejjjmeeeddddccccR
-TTTEEBddddekelgjjgleeedddddcc
-SSSEBccddeddddddhjjhdpddceccI
-SSTBIIIcccccccccIjIccccDIIIID
-EOF
-)"
-    # flames under the cauldron
-    ui_add_psprite 10 17 1 rand "$(cat <<'EOF'
-EOSSSSTDDEDDDDDDDDDDDDDDDDDDDDDDDDIIJ
-ECOSSTLLDDDEDDDDDDDDDDEDtDDDDDDDII...
-ECOSST..LIDDDqqDEDjDDjfDvDDDDjIIq....
-ECEOTK..yLLIDvqDqqjjjjjyyqjjqIIvq....
-ECEOTjyyyqmmyyvmyqgggygvyvjjqyjyvvjj.
-ECEEEmKyyyvtyyyyyyffyyvyyvgggyyyyvgg.
-ECEEmmmvvvtvvvvvvvtvvvvvvvttvvvvvttjj
-IIIIIIImtttttttttttttttttttttttttttjj
---
-EOSSSSTDDEDDDDDDDDDDDDDDDDDDDDDDDDIIJ
-ECOSSTLLDDDEDDDDDtDDDDEDDtqDDDDDII...
-ECOSST..LIDDDfDDvvjDDqfDDvqDDqDI.....
-ECEOTK..y.LIqqfDyvjjjvjjyvtjDvq......
-ECEOTjmmyymmqqyvyvggyyqgvvvjjyvyyjjj.
-ECEEEmKjyyvjjyyyyyftyyvvyyvgtyyyyvgg.
-ECEEmmmvvvtjvvvvvvtvvvvvvvttvvvvvtgjj
-IIIIIIImtttttttttttttttttttttttttttjj
---
-EOSSSSTDDEDDDDDDDDDDDDDDDDDDDDDDDDIIJ
-ECOSSTLLDDDEDDDDDDDDDDqDDDDDDDqDII...
-ECOSST..LIDDDfDqmDjDDvqDDDDDDtqIq....
-ECEOTK...LLImjvqmmjjyytjqDjjDvt.q....
-ECEOTjyyjyqmmyyqqyggvyvgyjjjjyvqqyyj.
-ECEEEmKyyyyjtyyvjyyvyyvyyvggtyyvyyyv.
-ECEEmmmvvvvjvvvvvvvvvvvvvvftvvvvvvvtj
-IIIIIIImttttttttttttttttttttttttttttj
---
-EOSSSSTDDEDDDDDDDDDDDDDDDDDDDDDDDDIIJ
-ECOSSTLLDDDEDDDDDDDDDDEDDDDDDDDDII...
-ECOSST..LIDDDfDDmDjDDjfDDtDDDjII.....
-ECEOTK..qLLIDmmDmmtjjjjjyvDEDII......
-ECEOTjmmqyymymmmjyvyyqggvvvyyjjyyjjj.
-ECEEEmKvyyyyyyvjtyyyyyfvyyvyyvnyyvgg.
-ECEEmmmvvvvvvvtfvvvvvvtvvvvvvvvvvtgjj
-IIIIIIImtttttttttttttttttttttttttttjj
---
-EOSSSSTDDEDDDDDDDDDDDEDDDDDDDDDDDDIIJ
-ECOSSTLLDDDEDDDDDDDDtqEDDqDDDDDDII...
-ECOSST..LqDDDfDDEDjDvtfDvqDDDjII.....
-ECEOTK..vqLIDjfDqmjyyvjyytDEDIIqy....
-ECEOTjmmyvqmqyymyjgvyvgvyvqqyjjqyyjj.
-ECEEEmKvyyvjjyyyyyvyyyvyyvgyyvnnyyvg.
-ECEEmmmvvvtjvvvvvvvvvvvvvvvvvvtvvvtgj
-IIIIIIImttttttttttttttttttttttttttttj
---
-EOSSSSTDDEDDDDDDDDDDDDDDDDDDDDDDDDIIJ
-ECOSSTLLDDDEDDDDDDDDqDEDDDDDqDDDII...
-ECOSST..LIDDDfDDmDjDtDfDtDDDqjII.....
-ECEOTK.qy.LImjfDmmtjvtjjvDjjvtI......
-ECEOTjmqyymmmyyqjyvyyvgyyqjjvytvjyyq.
-ECEEEmKjyyvjjyyvtyyyyytyyvggtyyvyyyv.
-ECEEmmmvvvtjvvvvvvvvvvvvvvttvvvvvvvtj
-IIIIIIImttttttttttttttttttttttttttttj
-EOF
-)" 0
-    # left candle flame
-    ui_add_psprite 7 0 3 seq "$(cat <<'EOF'
-...j
-.uuj
-.yzj
-.zzz
---
-...j
-.yyj
-.uzj
-.zzz
---
-...j
-.ttj
-.wzj
-.zzz
-EOF
-)" 0
-    # right candle flame
-    ui_add_psprite 10 54 3 seq "$(cat <<'EOF'
-PJ
-uu
-zz
-zz
---
-PJ
-yy
-zz
-zz
---
-PJ
-tt
-zz
-zz
-EOF
-)" 0
-    # smoke / sparks: scene-row scene-col drift height kind
-    SC_SOURCES=("4 36 -1 99 gsmoke" "4 40 -1 99 gsmoke" "4 44 0 99 gsmoke" "4 47 1 99 gsmoke" "5 39 0 6 spark")
-}
-
-scene_pixside() {
-    SC_W=88 SC_H=36
-    ui_set_palette "a28 b35 c41 d47 e52 f94 g121 h136 i137 j157 k178 l180 m202 n220 o223 p233 q235 r237 s239 t241 u243 v245 w247 x249 y253 z255"
-    # the picture: 2 rows of the text below = 1 row of the terminal; a letter is a colour (see the palette above), . = nothing
-    SC_PIX=$(cat <<'EOF'
-........................................................................................
-........................................................................................
-........................................................................................
-....................ttttttttt...........................................................
-...................trrrtrrrrrt..........................................................
-...................tsrrtrsrrrrt.........................................................
-..................tsrrrstpppprrt........................................................
-..................tsrsrrrrqt.trrt.......................................................
-.................tssrrrrrrrqt.trp.......................................................
-.................tsrrrsrrrrqp.trrt......................................................
-................tsrrsrrrrrrrqt.tpp......................................................
-..........f.....tssrrrrrrrrrrqt.........................................................
-.........fff...tqqqqqqqqqkkkqqq.........................................................
-..........fff.ptpppppppppkpkpppt........................................................
-...........ffffqqqqqqqqqqhhhqqqpt.......................................................
-.........ppprfffrrrrrrrrrrrrrrrrrppt....................................................
-.........prrrrfffttttttttttttttttrrrpt..................................................
-.........ttttttfff......illlllllltttttt.................................................
-................ffffyyyyillllllllo.....t................................................
-................wyfffyyyilllllllllo.....................................................
-................wyyfffyyilllllllllo.....................................................
-................wyyyfffyillllllllllo....................................................
-................wyyyyfffflllllllllo.....................................................
-................wyyyyyyfffllllllllo.....................................................
-................wyyyyyyyfffllllllo......................................................
-...............wyyyyyyyyiffflozzzzz.....................................................
-...............wyyyyyyyyxzfffzzzzzzz....................................................
-...............wyyyyyyyyxzzffffzzzzz....................................................
-...............wyyyyyyyyxzzzzfffzzzzz...................................................
-...............wyyyyyyyyqqqqqqqffzzooo..................................................
-..............pwyyyyyyqqrrrrrhkqfoollll.................................................
-..............pwyyyqqqqrrrrrrhfollllillo................................................
-.............pqqwyyqqqqrrrrprhklllillill................................................
-.............pqqwyyqqqqprrprrhflllillill................................................
-.............pqqqwyqqqprrrprrhkizlillill................................................
-............pqqqqwyqqqprrrprrhfrzzillilf................................................
-............pqqqqwyqqqprrrprrhkrzzziiiffff..............................................
-...........pqqqqqqwqqqprrrprrhftzzzzz...fff.............................................
-...........pqqqqqqwqqqprrrprtttzzzzz.....fff............................................
-...........pqqqqqqqqqqprrtptzzzzzzzz......fff...........................................
-...........pqqqqqqqqqqpttqxzzzzzzzz........ffff.........................................
-..........pqqqqqqqqqqqqqqqqxzzzzzzz..........fff...xxxxxxxxxxxxxxxxxxxxx................
-..........pqqqqqqqqqqqqqqqqxzzzzzzz..........xfffxxaaaaaaaaaaaaaaaaaaaaaxxxxxx..........
-..........pqqqqqqqqqqqqqqqqqxzzzzzqs.....xxxxaafffabbbbbbbbbbbbbbbbbbbbbaaaaaaxxxx......
-..........pqqqqqqqqqqqqqqqqqxzzzzzqs...xxuaaabbbffffcccdddddddddddddccccbbbbbbaaauxx....
-.........pqqqqqqqqqqqqqqqqqqqxzzzqqs..xuuabbbbccccfffddddddddddddddddddccccccbbbbauux...
-.........pqqqqqqqqqqqqqqqqqqqxzzqqs.vvxuuubbbbcccccfffcdddddddddddddcccccccccbbbbuuurv..
-.........pqqqqqqqqqqqqqqqqqqqqxzqqsvsqsxruuuubbbbbbcfcccccccccccccccccccbbbbbbuuuurrqsv.
-.........pqqqqqqqqqqqqqqqqqqqqzqqqsvq.vq.xrrruuuuuubbbbbbbbbbbbbbbbbbbbbuuuuuurrrrvq.vq.
-........pqqqqqqqqqqqqqqqqqqqqqqqqqssq.vsv...pxrrrrruuuuuuuuuuuuuuuuuuuuurrrrrrr..vsq.vsv
-........pqqqqqqqqqqqqqqqqqqqqqqqqsvq...vq..rrpqqrqpxrrrrrrrrrrrrrrrrrrrrppqqqqqr.vq...vq
-........pqqqqqqqqqqqqqqqqqqqqqqqqsvq...vq..rqqqqrrqqqqqqpqqqqqrqqqqqqqqrrrqqrqqp.vq...vq
-........pqqqqqqqqqqqqqqqqqqqqqqqqsvq...vq.rqrpqqqqqqqrqqqqqqrqqqqqqqqqqpqrpqrqqqrvq...vq
-.......pqqqqqqqqqqqqqqqqqqqqqqqqqsvq...vqrqqrqqqqqqqqqqqqqqqqqqqqqqqqrrqpqpqqqrqqvq...vq
-.......pqqqqqqqqqqqqqqqqqqqqqqqqqsvsv.vsqrqrqqqqqrqqqrqqpqqpqqqpqqqrqpqqrqqqqrqqqvsv.vsq
-.......pqqqqqqqqqqqqqqqqqqqqqqqqqs.vq.vq.pqqpqqqpqpqqqqqqrqqrrprqqqqqrqpqpqqrqqrqpvq.vq.
-.......pqqqqqqqqqqqqqqqqqqqqqqqqqs.vsvsq.rqqqqqqqqqqqprpqqrpqqqqqqqrqqqqqqqqqpqqqrvsvsq.
-......pqqqqqqqqqqqqqqqqqqqqqqqqqqs..vqq..rpqpqppqqqqqqqqqqqrqqpqqqqqrqqqqqqqqqqprp.vqq..
-......pqqqqqqqqqqqqqqqqqqqqqqqqqqs.......rqqqqqqpqqqqqpqqpqqrqqqqqqqqqprqqqqppqqqp......
-......pqqqqqqqqqqqqqqqqqqqqqqqqqqs........rqqqrqrqqpmqqqqmqrqrmqrqqqqqqqppqqqrqqp.......
-......pqqqqqqqqqqqqqqqqqqqqqqqqqqs.........pqqrqqqqqmqqqqmprqqmqqqrqqqqqqqqqpqqp........
-.....pqqqqqqqqqqqqqqqqqqqqqqqqqqqs.........rqpqmqqqmmmqqmmmrrmmmqqqrrpqpqqqqqqqp........
-.....pqqqqqqqqqqqqqqqqqqqqqqqqqqqs..........rppmqrqmnmqqmnmqqmnmqqqpqqqqqqrrqpp.........
-.....pqqqqqqqqqqqqqqqqqqqqqqqqqqqs............mmmqqmnmqqmnmqqmnmqqqqpqqqmqqqp...........
-.....pqqqqqqqqqqqqqqqqqqqqqqqqqqqs........m...mnmqpmnmqqmnmqqmnmqqrqqqqqmqpp............
-....pqqqqqqqqqqqqqqqqqqqqqqqqqqqqs........m...mnmrmnnnmmnnnmmnnnmqqmrqqmmm...m..........
-....pqqqqqqqqqqqqqqqqqqqqqqqqqqqqs....eeemmmemnnnmmnnnmmnnnmmnnnmemmmeemnmeemmmeeeeeeee.
-....pqqqqqqqqqqqqqqqqqqqqqqqqqqqqs....eeemnmemnnnmmnnnmmnnnmmnnnmemmmemmnmmemmmeeeeeeee.
-....pqqqqqqqqqqqqqqqqqqqqqqqqqqqqs....eemnnnmmnnnmmnnnmmnnnmmnnnmmmnmmmnnnmmmnmmeeeeeee.
-...pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqs....eemnnnmnnnnmnnnnmnnnnmnnnnnmnnnmmnnnmmnnnmeeeeeee.
-...pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqs....emnnnnmnnnnmnnnnmnnnnmnnnnmnnnnmnnnnmnnnnnmeeeeee.
-......................................eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.
-EOF
-)
-    # stir: 6 frames of 45x11 cells, every 2 tick(s), seq
-    ui_add_psprite 14 33 2 seq "$(cat <<'SPRITE_END'
-zzzz.........................................
-zzooo........................................
-oollll.......................................
-lllillo......................................
-lillill......................................
-lillill......................................
-lillill......................................
-zillilf......................................
-zziiiffff....................................
-zzzz...fff...................................
-zzz.....fff..................................
-zzz......fff.................................
-zz........ffff...............................
-zz..........fff...xxxxxxxxxxxxxxxxxxxxx......
-zz..........xfffxxaaaaaaaaaaaaaaaaaaaaaxxxxxx
-zqs.....xxxxaafffabbbbbbjbbbbbbbbbbbbbbaaagaa
-zqs...xxuaaabbbffffcccdddddddddddddccccbbbbbb
-qqs..xuuabbbbccccfffddddddddddddddddddccccccb
-qs.vvxuuubbbbcccccfffcdddddddddddddcccccjcccb
-qsvsqsxruuuubbbbgbcfccccccjcccccccjccccbbbbbb
-qsvq.vq.xrrruuuuuubbbbbbbbbbbbbbbbbbbbbuuuuuu
-qssq.vsv...pxrrrrruuuuuuuuuuuuuuuuuuuuurrrrrr
---
-zzzz.........................................
-zzooo........................................
-oollll.......................................
-lllillo......................................
-lillill......................................
-lillill......................................
-lillill......................................
-zillilfff....................................
-zziii..ffff..................................
-zzzz.....fff.................................
-zzz.......ffff...............................
-zzz.........ffff.............................
-zz............fff............................
-zz.............ffffxxxxxxxxxxxxxxxxxxxx......
-zz..........xxxxxffffaaaaaaaaaaaaaaaaaaxxxxxx
-zqs.....xxxxaaaaaabfffbbbbbbbbbbbbbbbbbaaaaaa
-zqs...xxuaaabbbbbbccffffdddddddddddccccbbbbbb
-qqs..xuuabbbbccgcccdddfdddddddjdddddddccccccb
-qs.vvxuuubbbbcccccccccdddddddddddddcccgcccccb
-qsvsqsxruuuubbbbbbccccccccccccccccccjccbbbbbb
-qsvq.vq.xrrruuuuuubbbbbbbbbbbbbbbbbbbbbuuuuuu
-qssq.vsv...pxrrrrruuuuuuuuuuuuuuuuuuuuurrrrrr
---
-zzzz.........................................
-zzooo........................................
-oollll.......................................
-lllillo......................................
-lillill......................................
-lillill......................................
-lillill......................................
-zillilfff....................................
-zziii...fff..................................
-zzzz......fff................................
-zzz.........fff..............................
-zzz............fff...........................
-zz...............fff.........................
-zz................xfffxxxxxxxxxxxxxxxxx......
-zz..........xxxxxxaaafffaaaaaaaaaaaaaaaxxxxxx
-zqs.....xxxxaaaaaabbbbbfffbbbbbbbbbbbbbaaaaaa
-zqs...xxuaaabbbbbbccccdddfffdddddddccccbbbbbb
-qqs..xuuabbbbccjcccddddddddfddddddddddccccccb
-qs.vvxuuubbbbcccccccccdjdddddddddddcccccccccb
-qsvsqsxruuuubbbbbjcccjccccccccjccccccccbbjbbb
-qsvq.vq.xrrruuuuuubbbbbbbbbbbbbbbbbbbbbuuuuuu
-qssq.vsv...pxrrrrruuuuuuuuuuuuuuuuuuuuurrrrrr
---
-zzzz.........................................
-zzooo........................................
-oollll.......................................
-lllillo......................................
-lillill......................................
-lillill......................................
-lillill......................................
-zillilfff....................................
-zziii...fff..................................
-zzzz......fff................................
-zzz.........fff..............................
-zzz...........ff.............................
-zz..............ff...........................
-zz...............fffxxxxxxxxxxxxxxxxxxx......
-zz..........xxxxxxafffaaaaaaaaaaaaaaaaaxxxxxx
-zqs.....xxxxaaaaaabbbfffbbbbbbbbbbbbbbbaaajaa
-zqs...xxuaaabbbbbbccccdfffdddddddddjcccbgbbbb
-qqs..xuuabbbbccccccddddddfffddddddddddccccccb
-qs.vvxuuubbbbcccccccccdddddfffdddddcccjcccccb
-qsvsqsxruuuubbbbbbcccccccccccfcccgcccccbbgbbb
-qsvq.vq.xrrruuuuuubbbbbbbbbbbbbbbbbbbbbuuuuuu
-qssq.vsv...pxrrrrruuuuuuuuuuuuuuuuuuuuurrrrrr
---
-zzzz.........................................
-zzooo........................................
-oollll.......................................
-lllillo......................................
-lillill......................................
-lillill......................................
-lillill......................................
-zillilff.....................................
-zziii..fff...................................
-zzzz....fff..................................
-zzz.......fff................................
-zzz........fff...............................
-zz...........fff.............................
-zz............fff.xxxxxxxxxxxxxxxxxxxxx......
-zz..........xxxxfffaaaaaaaaaaaaaaaaaaaaxxxxxx
-zqs.....xxxxaaaaafffbbbbbbbbbbbbbbbbbbbaaaaaa
-zqs...xxuaaabbbbbbcfffdddddddddddddccccbbbbbb
-qqs..xuuabbbbccccccdfffddddddddddddjddccccccb
-qs.vvxuuubbbbcccccccccfffddddddddjdcgcccccccb
-qsvsqsxruuuubbbbbbcccccfffjccccccccccccbjbbbb
-qsvq.vq.xrrruuuuuubbbbbbbfffbbbbbbbbbbbuuuuuu
-qssq.vsv...pxrrrrruuuuuuuufuuuuuuuuuuuurrrrrr
---
-zzzz.........................................
-zzooo........................................
-oollll.......................................
-lllillo......................................
-lillill......................................
-lillill......................................
-lillill......................................
-zillilff.....................................
-zziii.fff....................................
-zzzz...fff...................................
-zzz.....fff..................................
-zzz......fff.................................
-zz........fff................................
-zz..........fff...xxxxxxxxxxxxxxxxxxxxx......
-zz..........xfffxxaaaaaaaaaaaaaaaaaaaaaxxxxxx
-zqs.....xxxxaafffajbbbbbbbbbbjbbbbbbbbbaaaaaa
-zqs...xxuaaabbbfffccccdddddddddddddccccgbbbbb
-qqs..xuuabbbbcccfffdddddddddddddddddddccccccb
-qs.vvxuuubbbbccccffffcdddddddddddddcccccccccb
-qsvsqsxruuuubbbbjbcfffcccccccccccccccccbbbbbb
-qsvq.vq.xrrruuuuuubbfffbbbbbbbbbbbbbbbbuuuuuu
-qssq.vsv...pxrrrrruuufuuuuuuuuuuuuuuuuurrrrrr
-SPRITE_END
-    )"
-    # flames: 6 frames of 44x6 cells, every 1 tick(s), rand
-    ui_add_psprite 28 40 1 rand "$(cat <<'SPRITE_END'
-.rqqqqqqqqqqqprpqqrpqqqqqqqrqqqqqqqqqpqqqrvs
-.rpqpqppqqqqqqqqqmqrqqmqqqqqrqqqqqqqqqqprp.v
-.rqqqqqqpqqqqqpqqmqqrqmqqqqqqqprqqqqppqqqp..
-..rqqqrqrqqpmqqqqmqrqrmqrqqqqqqqppqqqrqqp...
-...pqqrmqqqqmqqqqmprqqmqqqrqqqqqqqqqpqqp....
-...rqpqmqqqmmmqqmmmrrmmmqqqrrpqpqqqqqqqp....
-....rppmqrqmnmqqmnmqqmnmqqqpqqqqqqrrqpp.....
-......mmmqqmnmqqmnmqqmnmqqqqpqqqmqqqp.......
-..m...mnmqpmnmqqmnmqqmnmqqrqqqqqmqpp........
-..m...mnmrmnnnmmnnnmmnnnmqqmrqqmmm...m......
-emmmemnnnmmnnnmmnnnmmnnnmemmmeemnmeemmmeeeee
-emnmemnnnmmnnnmmnnnmmnnnmemmmemmnmmemmmeeeee
---
-.rqqqqqqqqqqqprpqqrpqqqqqqqrqqqqqqqqqpqqqrvs
-.rpqpqppqqqqqqqqqqqrqqpqqqqqrqqqqqqqqqqprp.v
-.rqqqqqqpqqqqqpqqpqqrqqqqqqqqqprqqqqppqqqp..
-..rqqqrqrqqpqqqqqmqrqrqqrqqqqqqqppqqqrqqp...
-...pqqrmqqqqqqqqqmprqqqqqqrqqqqqqqqqpqqp....
-...rqpqmqqqmmmqqmmmrrmmmqqqrrpqpqqqqqqqp....
-....rppmqrqmnmqqmnmqqmnmqqqpqqqqqqrrqpp.....
-......mmmqqmnmqqmnmqqmnmqqqqpqqqmqqqp.......
-..mm..mnmqpmnmqqmnmqqmnmqqrqqqqqmqmp..m.....
-..mm..mnmrmnnnmmnnnmmnnnmqqmrqqmmmm..mm.....
-emmmemnnnmmnnnmmnnnmmnnnmemmmeemnmeemmmeeeee
-emnmemnnnmmnnnmmnnnmmnnnmemmmemmnmmemmmeeeee
---
-.rqqqqqqqqqqqprpqqrpqqqqqqqrqqqqqqqqqpqqqrvs
-.rpqpqppqqqqqqqqqqqrqqpqqqqqrqqqqqqqqqqprp.v
-.rqqqqqqpqqqqqpqqmqqrqqqqqqqqqprqqqqppqqqp..
-..rqqqrqrqqpqqqqqmqrqrmqrqqqqqqqppqqqrqqp...
-...pqqrmqqqqqqqqqmprqqmqqqrqqqqqqqqqpqqp....
-...rqpqmqqqmmmqqmmmrrmmmqqqrrpqpqqqqqqqp....
-....rppmqrqmnmqqmnmqqmnmqqqpqqqqqqrrqpp.....
-......mmmqqmnmqqmnmqqmnmqqqqpqqqmqqqp.......
-..mm..mnmqpmnmqqmnmqqmnmqqrqqqqqmqmp........
-..mm..mnmrmnnnmmnnnmmnnnmqqmrqqmmmm..m......
-emmmemnnnmmnnnmmnnnmmnnnmemmmeemnmeemmmeeeee
-emnmemnnnmmnnnmmnnnmmnnnmemmmemmnmmemmmeeeee
---
-.rqqqqqqqqqqqprpqqrpqqqqqqqrqqqqqqqqqpqqqrvs
-.rpqpqppqqqqqqqqqqqrqqpqqqqqrqqqqqqqqqqprp.v
-.rqqqqqqpqqqqqpqqmqqrqqqqqqqqqprqqqqppqqqp..
-..rqqqrqrqqpqqqqqmqrqrmqrqqqqqqqppqqqrqqp...
-...pqqrmqqqqqqqqqmprqqmqqqrqqqqqqqqqpqqp....
-...rqpqmqqqmmmqqmmmrrmmmqqqrrpqpqqqqqqqp....
-....rppmqrqmnmqqmnmqqmnmqqqpqqqqqqrrqpp.....
-......mmmqqmnmqqmnmqqmnmqqqqpqqqmqqqp.......
-..mm..mnmqpmnmqqmnmqqmnmqqrqqqqqmqpp........
-..mm..mnmrmnnnmmnnnmmnnnmqqmrqqmmm...m......
-emmmemnnnmmnnnmmnnnmmnnnmemmmeemnmeemmmeeeee
-emnmemnnnmmnnnmmnnnmmnnnmemmmemmnmmemmmeeeee
---
-.rqqqqqqqqqqqprpqqrpqqqqqqqrqqqqqqqqqpqqqrvs
-.rpqpqppqqqqmqqqqmqrqqpqqqqqrqqqqqqqqqqprp.v
-.rqqqqqqpqqqmqpqqmqqrqqqqqqqqqprqqqqppqqqp..
-..rqqqrqrqqpmqqqqmqrqrqqrqqqqqqqppqqqrqqp...
-...pqqrqqqqqmqqqqmprqqmqqqrqqqqqqqqqpqqp....
-...rqpqqqqqmmmqqmmmrrmmmqqqrrpqpqqqqqqqp....
-....rppqqrqmnmqqmnmqqmnmqqqpqqqqqqrrqpp.....
-......mmmqqmnmqqmnmqqmnmqqqqpqqqmqqqp.......
-..mm..mnmqpmnmqqmnmqqmnmqqrqqqqqmqpp..m.....
-..mm..mnmrmnnnmmnnnmmnnnmqqmrqqmmm...mm.....
-emmmemnnnmmnnnmmnnnmmnnnmemmmeemnmeemmmeeeee
-emnmemnnnmmnnnmmnnnmmnnnmemmmemmnmmemmmeeeee
---
-.rqqqqqqqqqqqprpqqrpqqqqqqqrqqqqqqqqqpqqqrvs
-.rpqpqppqqqqmqqqqmqrqqpqqqqqrqqqqqqqqqqprp.v
-.rqqqqqqpqqqmqpqqmqqrqqqqqqqqqprqqqqppqqqp..
-..rqqqrqrqqpmqqqqmqrqrmqrqqqqqqqppqqqrqqp...
-...pqqrqqqqqmqqqqmprqqmqqqrqqqqqqqqqpqqp....
-...rqpqqqqqmmmqqmmmrrmmmqqqrrpqpqqqqqqqp....
-....rppqqrqmnmqqmnmqqmnmqqqpqqqqqqrrqpp.....
-......mmmqqmnmqqmnmqqmnmqqqqpqqqmqqqp.......
-..m...mnmqpmnmqqmnmqqmnmqqrqqqqqmqpp........
-..m...mnmrmnnnmmnnnmmnnnmqqmrqqmmm...m......
-emmmemnnnmmnnnmmnnnmmnnnmemmmeemnmeemmmeeeee
-emnmemnnnmmnnnmmnnnmmnnnmemmmemmnmmemmmeeeee
-SPRITE_END
-    )" 0
-    # smoke / sparks: scene-row scene-col drift height kind
-    SC_SOURCES=("20 49 -1 99 gsmoke" "20 55 -1 99 gsmoke" "20 61 0 99 gsmoke" "20 67 1 99 gsmoke" "20 73 1 99 gsmoke" "21 61 0 8 spark")
-}
-
-scene_pixsidem() {
-    SC_W=66 SC_H=27
-    ui_set_palette "a28 b35 c41 d47 e52 f94 g121 h136 i137 j157 k178 l180 m202 n220 o223 p233 q235 r237 s239 t241 u243 v245 w247 x249 y253 z255"
-    # the picture: 2 rows of the text below = 1 row of the terminal; a letter is a colour (see the palette above), . = nothing
-    SC_PIX=$(cat <<'EOF'
-..................................................................
-..................................................................
-...............ttttttt............................................
-..............trrtrrrrt...........................................
-..............tsrtrsrrrt..........................................
-..............trsrtrpptrt.........................................
-.............tsrrrrrrt.tp.........................................
-.............tsrrsrrrp.trt........................................
-............tsrsrrrrrrttpp........................................
-.......ff..tqqqqqqqkkqqq..........................................
-........ff.tpppppppkpppt..........................................
-.......pprffrrrrrrrrrrrrtpt.......................................
-.......prrrffttttttttttttrrpt.....................................
-.......tttttff....illllllttttt....................................
-............wyfyyyillllllo........................................
-............wyyffyilllllllo.......................................
-............wyyffyilllllllo.......................................
-............wyyyyfflllllllo.......................................
-............wyyyyyfflllllo........................................
-...........wyyyyyyifflozzzz.......................................
-...........wyyyyyyxzffzzzzz.......................................
-...........wyyyyyyxzzzffzzzz......................................
-...........wyyyyyyqqqqqqfzzoo.....................................
-...........wyyyyyqrrrrhqlollll....................................
-..........pqwyyqqrrrrrhlllllil....................................
-..........pqwyyqqqrrrrhlllllil....................................
-.........pqqqwyqqrrrrrhrzzllil....................................
-.........pqqqwyqqrrrrrhrzzziifff..................................
-........pqqqqqwqqrrrrrhtzzzz..fff.................................
-........pqqqqqqqqrrtpzzzzzz....fff................................
-........pqqqqqqqqttqzzzzzzz.....ffff..............................
-........qqqqqqqqqqqqxzzzzzz.......ff..xxxxxxxxxxxxxxxx............
-........qqqqqqqqqqqqqzzzzzz....xxxxffxabbbbbbbbbbbbbbbxxxxxxxx....
-........qqqqqqqqqqqqqxzzzzs..xxuaabbfffccddddddddddcccbbbbbaaux...
-.......pqqqqqqqqqqqqqqxzzqs..xuabbbcccffddddddddddddddccccbbbaux..
-.......pqqqqqqqqqqqqqqxzqqsvvxuuuubccccffcdddddddddcccccccbuuuurv.
-.......pqqqqqqqqqqqqqqqzqqvq.v.xrruuuuubbbbbbbbbbbbbbbuuuuurrrv.vq
-......pqqqqqqqqqqqqqqqqqqqsq.vv..pxrrruuuuuuuuuuuuuuuurrrrrr.vs.vv
-......pqqqqqqqqqqqqqqqqqqsv..vq.rrqqrrqrrrrrrrrrrrrrrrrrqrqq.vq..v
-......pqqqqqqqqqqqqqqqqqqsv..vq.rrpqqqqqrqqqqrqqqqqqqqqrqrqqrvq..v
-.....pqqqqqqqqqqqqqqqqqqqsv..vqrqrqqqqqqqqqqqqqqqqqqrrpqqqqrqvq..v
-.....pqqqqqqqqqqqqqqqqqqqsvv.vqrqqqqqrqqrqqrqrrpqqqqrqrqqrrqqvv.vq
-.....pqqqqqqqqqqqqqqqqqqqsvsvs.rqqqqqqqqprqqrqqqqqrqqqqqqqpqqrvvsq
-.....qqqqqqqqqqqqqqqqqqqqs.vqq.rqpqpqqqqqqqqrqqqqqqrqqqqqqqqrpvqq.
-.....qqqqqqqqqqqqqqqqqqqqs.....rqqqqrqqqqqqpqrrqrqqqqqqqqqrqqp....
-.....qqqqqqqqqqqqqqqqqqqqs......pqqrqqqmqqqmrqqqqqrqqqqqqpqq......
-....pqqqqqqqqqqqqqqqqqqqqs......rqpqqqqmmqmmrrmmqqrrpqqqqqqq......
-....pqqqqqqqqqqqqqqqqqqqqs.......rpmqrqnmqmnqqmnqqqqqqqqrqp.......
-....pqqqqqqqqqqqqqqqqqqqqs......m..nmqpnmqmnqqmnqqrqqqmqp.........
-...pqqqqqqqqqqqqqqqqqqqqqs......m..nmrnnnmnnnmnnmqqrqqmm..m.......
-...pqqqqqqqqqqqqqqqqqqqqqs...eemmemnnmnnnmnnnmnnmemmemnmemmmeeeeee
-...pqqqqqqqqqqqqqqqqqqqqqs...emnnmmnnmnnnmnnnmnnmmnmmnnnmmnmeeeeee
-..pqqqqqqqqqqqqqqqqqqqqqqs...emnnmnnnmnnnnnnnnnnnmnnmnnnmnnneeeeee
-...qqqqqqqqqqqqqqqqqqqqqqs...ennnmnnnmnnnennennnmnnnmnnnennnmeeeee
-EOF
-)
-    # stir: 6 frames of 35x9 cells, every 2 tick(s), seq
-    ui_add_psprite 10 24 2 seq "$(cat <<'SPRITE_END'
-zzz................................
-zzzz...............................
-fzzoo..............................
-lollll.............................
-llllil.............................
-llllil.............................
-zzllil.............................
-zzziifff...........................
-zzzz..fff..........................
-zzz....fff.........................
-zzz.....ffff.......................
-zzz.......ff..xxxxxxxxxxxxxxxx.....
-zzz....xxxxffxabbbbjbbbbbbbbbbxxxxx
-zzs..xxuaabbfffccddddddddddcccbbbbb
-zqs..xuabbbcccffddddddddddddddccccb
-qqsvvxuuuubccgcffcdddddddddccccjccb
-qqvq.v.xrruuuuubbbbbbbbbbbbbbbuuuuu
-qqsq.vv..pxrrruuuuuuuuuuuuuuuurrrrr
---
-zzz................................
-zzzz...............................
-fzzoo..............................
-lollll.............................
-llllil.............................
-llllil.............................
-zzllilff...........................
-zzzii.fff..........................
-zzzz....ff.........................
-zzz......ffff......................
-zzz........fff.....................
-zzz.........fffxxxxxxxxxxxxxxx.....
-zzz....xxxxxxxfffabbbbbbbbbbbbxxxxx
-zzs..xxuaabbbbccfffddddddddcccbbbbb
-zqs..xuabbbcgccddfdddddjddddddccccb
-qqsvvxuuuubcccccccdddddddddcjcccccb
-qqvq.v.xrruuuuubbbbbbbbbbbbbbbuuuuu
-qqsq.vv..pxrrruuuuuuuuuuuuuuuurrrrr
---
-zzz................................
-zzzz...............................
-fzzoo..............................
-lollll.............................
-llllil.............................
-llllil.............................
-zzllilff...........................
-zzzii..ff..........................
-zzzz....fff........................
-zzz.......ffff.....................
-zzz...........ff...................
-zzz...........xffxxxxxxxxxxxxx.....
-zzz....xxxxxxxabbfffabbbbbbbbbxxxxx
-zzs..xxuaabbbbcccdddffdddddcccbbbbb
-zqs..xuabbbcjccddddddfddddddddccccb
-qqsvvxuuuubcccccccjddddddddcccccccb
-qqvq.v.xrruuuuubbbbbbbbbbbbbbbuuuuu
-qqsq.vv..pxrrruuuuuuuuuuuuuuuurrrrr
---
-zzz................................
-zzzz...............................
-fzzoo..............................
-lollll.............................
-llllil.............................
-llllil.............................
-zzllilff...........................
-zzzii..ff..........................
-zzzz....fff........................
-zzz.......fff......................
-zzz..........ff....................
-zzz...........ffxxxxxxxxxxxxxx.....
-zzz....xxxxxxxaffffbbbbbbbbbbbxxxxx
-zzs..xxuaabbbbcccdfffddddddjccbgbbb
-zqs..xuabbbccccdddddffddddddddccccb
-qqsvvxuuuubcccccccdddfffdddcccccccb
-qqvq.v.xrruuuuubbbbbbbbbbbbbbbuuuuu
-qqsq.vv..pxrrruuuuuuuuuuuuuuuurrrrr
---
-zzz................................
-zzzz...............................
-fzzoo..............................
-lollll.............................
-llllil.............................
-llllil.............................
-zzllilf............................
-zzzii.fff..........................
-zzzz...ff..........................
-zzz......ff........................
-zzz........ff......................
-zzz........fffxxxxxxxxxxxxxxxx.....
-zzz....xxxxxxfffbbbbbbbbbbbbbbxxxxx
-zzs..xxuaabbbbcfffdddddddddcccbbbbb
-zqs..xuabbbccccdffdddddddddjddccccb
-qqsvvxuuuubcccccccffddddddccgccjccb
-qqvq.v.xrruuuuubbbbbffbbbbbbbbuuuuu
-qqsq.vv..pxrrruuuuuuuuuuuuuuuurrrrr
---
-zzz................................
-zzzz...............................
-fzzoo..............................
-lollll.............................
-llllil.............................
-llllil.............................
-zzllilf............................
-zzziifff...........................
-zzzz..fff..........................
-zzz....fff.........................
-zzz.....fff........................
-zzz.......ff..xxxxxxxxxxxxxxxx.....
-zzz....xxxxffxabbbbbbbbabbbbbbxxxxx
-zzs..xxuaabbfffccddddddddddcccgbbbb
-zqs..xuabbbccffdddddddddddddddccccb
-qqsvvxuuuubccjfffcdddddddddcccccccb
-qqvq.v.xrruuuuubffbbbbbbbbbbbbuuuuu
-qqsq.vv..pxrrruuuuuuuuuuuuuuuurrrrr
-SPRITE_END
-    )"
-    # flames: 6 frames of 33x5 cells, every 1 tick(s), rand
-    ui_add_psprite 21 30 1 rand "$(cat <<'SPRITE_END'
-.rqqqqqqqqprqqrqqqqqrqqqqqqqpqqrv
-.rqpqpqqqqqqqmrqqqqqqrqqqqqqqqrpv
-.rqqqqrqqqqqqmqrrqrqqqqqqqqqrqqp.
-..pqqrqqqmqqqmrqqqqqrqqqqqqpqq...
-..rqpqqqqmmqmmrrmmqqrrpqqqqqqq...
-...rpmqrqnmqmnqqmnqqqqqqqqrqp....
-..m..nmqpnmqmnqqmnqqrqqqmqp......
-..m..nmrnnnmnnnmnnmqqrqqmm..m....
-emmemnnmnnnmnnnmnnmemmemnmemmmeee
-mnnmmnnmnnnmnnnmnnmmnmmnnnmmnmeee
---
-.rqqqqqqqqprqqrqqqqqrqqqqqqqpqqrv
-.rqpqpqqqqqqqqrqqqqqqrqqqqqqqqrpv
-.rqqqqrqqqqqqpqrrqrqqqqqqqqqrqqp.
-..pqqrqqqqqqqmrqqqqqrqqqqqqpqq...
-..rqpqqqqmmqmmrrmmqqrrpqqqqqqq...
-...rpmqrqnmqmnqqmnqqqqqqqqrqp....
-..m..nmqpnmqmnqqmnqqrqqqmqp..m...
-..m..nmrnnnmnnnmnnmqqrqqmmm.mm...
-emmemnnmnnnmnnnmnnmemmemnmemmmeee
-mnnmmnnmnnnmnnnmnnmmnmmnnnmmnmeee
---
-.rqqqqqqqqprqqrqqqqqrqqqqqqqpqqrv
-.rqpqpqqqqqqqqrqqqqqqrqqqqqqqqrpv
-.rqqqqrqqqqqqmqrrqrqqqqqqqqqrqqp.
-..pqqrqqqqqqqmrqqqqqrqqqqqqpqq...
-..rqpqqqqmmqmmrrmmqqrrpqqqqqqq...
-...rpmqrqnmqmnqqmnqqqqqqqqrqp....
-..m..nmqpnmqmnqqmnqqrqqqmqp......
-..m..nmrnnnmnnnmnnmqqrqqmmm.m....
-emmemnnmnnnmnnnmnnmemmemnmemmmeee
-mnnmmnnmnnnmnnnmnnmmnmmnnnmmnmeee
---
-.rqqqqqqqqprqqrqqqqqrqqqqqqqpqqrv
-.rqpqpqqqqqqqqrqqqqqqrqqqqqqqqrpv
-.rqqqqrqqqqqqmqrrqrqqqqqqqqqrqqp.
-..pqqrqqqqqqqmrqqqqqrqqqqqqpqq...
-..rqpqqqqmmqmmrrmmqqrrpqqqqqqq...
-...rpmqrqnmqmnqqmnqqqqqqqqrqp....
-..m..nmqpnmqmnqqmnqqrqqqmqp......
-..m..nmrnnnmnnnmnnmqqrqqmm..m....
-emmemnnmnnnmnnnmnnmemmemnmemmmeee
-mnnmmnnmnnnmnnnmnnmmnmmnnnmmnmeee
---
-.rqqqqqqqqprqqrqqqqqrqqqqqqqpqqrv
-.rqpqpqqqmqqqmrqqqqqqrqqqqqqqqrpv
-.rqqqqrqqmqqqmqrrqrqqqqqqqqqrqqp.
-..pqqrqqqmqqqmrqqqqqrqqqqqqpqq...
-..rqpqqqqmmqmmrrmmqqrrpqqqqqqq...
-...rpmqrqnmqmnqqmnqqqqqqqqrqp....
-..m..nmqpnmqmnqqmnqqrqqqmqp..m...
-..m..nmrnnnmnnnmnnmqqrqqmm..mm...
-emmemnnmnnnmnnnmnnmemmemnmemmmeee
-mnnmmnnmnnnmnnnmnnmmnmmnnnmmnmeee
---
-.rqqqqqqqqprqqrqqqqqrqqqqqqqpqqrv
-.rqpqpqqqmqqqmrqqqqqqrqqqqqqqqrpv
-.rqqqqrqqmqqqmqrrqrqqqqqqqqqrqqp.
-..pqqrqqqmqqqmrqqqqqrqqqqqqpqq...
-..rqpqqqqmmqmmrrmmqqrrpqqqqqqq...
-...rpmqrqnmqmnqqmnqqqqqqqqrqp....
-..m..nmqpnmqmnqqmnqqrqqqmqp......
-..m..nmrnnnmnnnmnnmqqrqqmm..m....
-emmemnnmnnnmnnnmnnmemmemnmemmmeee
-mnnmmnnmnnnmnnnmnnmmnmmnnnmmnmeee
-SPRITE_END
-    )" 0
-    # smoke / sparks: scene-row scene-col drift height kind
-    SC_SOURCES=("15 37 -1 99 gsmoke" "15 41 -1 99 gsmoke" "15 46 0 99 gsmoke" "15 50 1 99 gsmoke" "15 55 1 99 gsmoke" "15 46 0 6 spark")
-}
-
-scene_pixsides() {
-    SC_W=44 SC_H=18
-    ui_set_palette "a28 b35 c41 d47 e52 f94 g137 h178 i180 j202 k220 l223 m233 n235 o237 p239 q241 r243 s245 t247 u249 v253 w255"
-    # the picture: 2 rows of the text below = 1 row of the terminal; a letter is a colour (see the palette above), . = nothing
-    SC_PIX=$(cat <<'EOF'
-............................................
-..........qqqq..............................
-.........qoqooo.............................
-.........qooomqo............................
-........qpooooqqq...........................
-........qooooonqm...........................
-.....f.qnnnnhhnq............................
-.....mffooooooooqq..........................
-....qqqffqqqqqqqqqq.........................
-........ffvviiiii...........................
-........vvfviiiiil..........................
-........vvvffiiiil..........................
-........vvvvffiww...........................
-.......tvvvvwffwww..........................
-.......tvvvvnwnfwwl.........................
-.......tvvvnoooniiii........................
-......mnvvnnoooiiiii........................
-......mntvnooooowiii........................
-......nnnnnooooqwwgff.......................
-.....mnnnnnoomwwww...f......................
-.....mnnnnnnnuwwww....ff..uuuuuuuuuu........
-.....nnnnnnnnnwwww...uuffabbbbbbbbbbuuuuu...
-.....nnnnnnnnnuwwp.urbbcffcddddddddcccbbau..
-....mnnnnnnnnnnwnpsurrbcccfcddddddccccbrrrs.
-....mnnnnnnnnnnnnpnsuourrrrrrrrrrrrrrrroonss
-....nnnnnnnnnnnnps.snonnonooooooooooonnnsn.s
-....nnnnnnnnnnnnps.snnonnnnnnnnnnnnnnnnnsn.s
-...mnnnnnnnnnnnnpsssonnnnnnnnnomnnnnnnonnssn
-...mnnnnnnnnnnnnp.snonnnnnnnnonnnnnnnnnnosn.
-...nnnnnnnnnnnnnp....nnnnnnnnnonnnnnnnmnm...
-...nnnnnnnnnnnnnp....onnnnjnjonjnonnnnnn....
-..mnnnnnnnnnnnnnp.....ojnnknknnknnnnnom.....
-..mnnnnnnnnnnnnnp....j.kjjknkjjknnnnjm......
-..nnnnnnnnnnnnnnp..ejjjkkkkjkkkkjjjjkejjeeee
-..nnnnnnnnnnnnnnp..ekkjkkkkjkkkkjkjkkjkjeeee
-..nnnnnnnnnnnnnnp..ekkekekkekekkekekkekkeeee
-EOF
-)
-    # stir: 6 frames of 23x6 cells, every 2 tick(s), seq
-    ui_add_psprite 7 16 2 seq "$(cat <<'SPRITE_END'
-wwl....................
-iiii...................
-iiii...................
-wiii...................
-wwgff..................
-ww...f.................
-ww....ff..uuuuuuuuuu...
-ww...uuffabbabbbbbbbuuu
-wp.urbbcffcddddddddcccb
-npsurrbcccfcddddddccbcb
-npnsuourrrrrrrrrrrrrrrr
-ps.snonnonooooooooooonn
---
-wwl....................
-iiii...................
-iiii...................
-wiiif..................
-wwg.ff.................
-ww....ff...............
-ww......ffuuuuuuuuuu...
-ww...uuuuffabbbbbbbbuuu
-wp.urbbcbcdfdddddddcccb
-npsurrbcccccddddddccccb
-npnsuourrrrrrrrrrrrrrrr
-ps.snonnonooooooooooonn
---
-wwl....................
-iiii...................
-iiii...................
-wiiif..................
-wwg..ff................
-ww.....ff..............
-ww.......ffuuuuuuuuu...
-ww...uuuuabffabbbbbbuuu
-wp.urbbcbcdddffddddcccb
-npsurrbccccccdddddccccb
-npnsuourrrrrrrrrrrrrrrr
-ps.snonnonooooooooooonn
---
-wwl....................
-iiii...................
-iiii...................
-wiiif..................
-wwg..ff................
-ww.....f...............
-ww.......fuuuuuuuuuu...
-ww...uuuuaffabbbbbbbuuu
-wp.urbbcccddffdddddcccb
-npsurrbcccccddffddccccb
-npnsuourrrrrrrrrrrrrrrr
-ps.snonnonooooooooooonn
---
-wwl....................
-iiii...................
-iiii...................
-wiii...................
-wwg.ff.................
-ww....f................
-ww.....ff.uuuuuuuuuu...
-ww...uuuafabbbbbbbbbuuu
-wp.urbbcccffddddddccccb
-npsurrbcccccfddddcccccb
-npnsuourrrrrrfrrrrrrrrr
-ps.snonnonooooooooooonn
---
-wwl....................
-iiii...................
-iiii...................
-wiii...................
-wwg.f..................
-ww...f.................
-ww....ff..uuuuuuuuuu...
-ww...uuffabbbbbabbbbuuu
-wp.urbbcffdddddddddcccb
-npsurrbccffcddddddccccb
-npnsuourrrrfrrrrrrrrrrr
-ps.snonnonooooooooooonn
-SPRITE_END
-    )"
-    # flames: 6 frames of 22x3 cells, every 1 tick(s), rand
-    ui_add_psprite 14 20 1 rand "$(cat <<'SPRITE_END'
-onnnnnnnnonnnnnnnnnnos
-.nnnnnnnnnonnnnnnnmnm.
-.onjnnjnjonjnonnnnnn..
-..ojnnknknnknnnnnom...
-.j.kjjknkjjknnnnjm....
-jjjkkkkjkkkkjjjjkejjee
---
-onnnnnnnnonnnnnnnnnnos
-.nnnnnnnnnonnnnnnnmnm.
-.onjnnnnjonnnonnnnnn..
-..ojnnknknnknnnnnom...
-.j.kjjknkjjknnnnjj.j..
-jjjkkkkjkkkkjjjjkejjee
---
-onnnnnnnnonnnnnnnnnnos
-.nnnnnnnnnonnnnnnnmnm.
-.onjnnnnjonjnonnnnnn..
-..ojnnknknnknnnnnom...
-.j.kjjknkjjknnnnjj....
-jjjkkkkjkkkkjjjjkejjee
---
-onnnnnnnnonnnnnnnnnnos
-.nnnnnnnnnonnnnnnnmnm.
-.onjnnnnjonjnonnnnnn..
-..ojnnknknnknnnnnom...
-.j.kjjknkjjknnnnjm....
-jjjkkkkjkkkkjjjjkejjee
---
-onnnnnnnnonnnnnnnnnnos
-.nnnnnnnnnonnnnnnnmnm.
-.onnnnjnjonjnonnnnnn..
-..ojnnknknnknnnnnom...
-.j.kjjknkjjknnnnjm.j..
-jjjkkkkjkkkkjjjjkejjee
---
-onnnnnnnnonnnnnnnnnnos
-.nnnnnnnnnonnnnnnnmnm.
-.onnnnjnjonjnonnnnnn..
-..ojnnknknnknnnnnom...
-.j.kjjknkjjknnnnjm....
-jjjkkkkjkkkkjjjjkejjee
-SPRITE_END
-    )" 0
-    # smoke / sparks: scene-row scene-col drift height kind
-    SC_SOURCES=("10 24 -1 99 gsmoke" "10 28 -1 99 gsmoke" "10 30 0 99 gsmoke" "10 34 1 99 gsmoke" "10 36 1 99 gsmoke" "10 30 0 4 spark")
-}
-
-scene_pixt2() {
-    SC_W=32 SC_H=13
-    ui_set_palette "a28 b35 c41 d47 e52 f94 g137 h180 i202 j220 k223 l233 m235 n237 o239 p241 q243 r245 s249 t253 u255"
-    # the picture: 2 rows of the text below = 1 row of the terminal; a letter is a colour (see the palette above), . = nothing
-    SC_PIX=$(cat <<'EOF'
-................................
-.......pppp.....................
-.......onnnp....................
-......pnnnmp....................
-...f..mnnnm.....................
-....ffnnnnnn....................
-....pffpthhhpp..................
-......tfthhhh...................
-......ttfhhhk...................
-......tttfhuu...................
-......tttuffuu..................
-.....ltmmnnhhhh.................
-.....mtmlnnughh.................
-....lmmmnnnuugff................
-....mmmmlnuuu..ff...............
-....mmmmmmuuu...sfsssssssssss...
-...lmmmmmmmum.sbbcfcdddddcccbbq.
-...mmmmmmmmmorsqqqbbccccccbqqqnr
-...mmmmmmmmmo.r.mnnqqqnqqqnmmr.r
-...mmmmmmmmmr.rnmmmmmmmmmmmmmm.r
-...mmmmmmmmmormmmmmmmmmmmmmmmnrm
-..mmmmmmmmmmo..mmmmmmmmmmmmmmm..
-..mmmmmmmmmmo...mmmmmiimmmmmm...
-..mmmmmmmmmmo....imjijjmmmil....
-..mmmmmmmmmmo.eiijijjjjiiijiieee
-..mmmmmmmmmm..ejjjjjjjjjjjjjjeee
-EOF
-)
-    # stir: 6 frames of 17x5 cells, every 2 tick(s), seq
-    ui_add_psprite 5 12 2 seq "$(cat <<'SPRITE_END'
-uu...............
-hhh..............
-ghh..............
-ugff.............
-u..ff............
-u...sfsssssssssss
-m.sbbcfcdddddcccb
-orsqqqqbcbccbcbqq
-o.r.mnnqqqnqqqnmm
-r.rnmmmmmmmmmmmmm
---
-uu...............
-hhh..............
-ghh..............
-ug.f.............
-u...ff...........
-u...ssffsssssssss
-m.sbbcccfddddcccb
-orsqqqbccccccbbqq
-o.r.mnnqqqnqqqnmm
-r.rnmmmmmmmmmmmmm
---
-uu...............
-hhh..............
-ghh..............
-ug.ff............
-u................
-u...sssffssssssss
-m.sbbcccdddddcccb
-orsqqqqbcccbccbqq
-o.r.mnnqqqnqqqnmm
-r.rnmmmmmmmmmmmmm
---
-uu...............
-hhh..............
-ghh..............
-ug.ff............
-u................
-u...ssafsssssssss
-m.sbbcccdddddcccb
-orsqqqbcccbcbcbqq
-o.r.mnnqqqnqqqnmm
-r.rnmmmmmmmmmmmmm
---
-uu...............
-hhh..............
-ghh..............
-ug.f.............
-u...f............
-u...ssfssssssssss
-m.sbbccffddddcccb
-orsqqqbcbfccccqqq
-o.r.mnnqqnnqqqnmm
-r.rnmmmmmmmmmmmmm
---
-uu...............
-hhh..............
-ghh..............
-ugff.............
-u..ff............
-u...sfsssssssssss
-m.sbbcfcdddddcccb
-orsqqqqfccccccbqq
-o.r.mnnnqqnqqqnmm
-r.rnmmmmmmmmmmmmm
-SPRITE_END
-    )"
-    # flames: 6 frames of 17x3 cells, every 1 tick(s), rand
-    ui_add_psprite 10 14 1 rand "$(cat <<'SPRITE_END'
-mmmmmmmmmmmmmmmnr
-.mmmmmmmnmmmmmmm.
-..mmmmmiimmmmmm..
-...imjijjmmmil...
-eiijijjjjiiijiiee
-ejjjjjjjjjjjjjjee
---
-mmmmmmmmmmmmmmmnr
-.mmmmmmmmmmmmmmm.
-..mmmmmimmmmmmm..
-...imjijjmmmimi..
-eiijijjjjiiijiiee
-ejjjjjjjjjjjjjjee
---
-mmmmmmmmmmmmmmmnr
-.mmmmmmmmmmmmmmm.
-..mmmmmiimmmmmm..
-...imjijjmmmim...
-eiijijjjjiiijiiee
-ejjjjjjjjjjjjjjee
---
-mmmmmmmmmmmmmmmnr
-.mmmmmmmmmmmmmmm.
-..mmmmmiimmmmmm..
-...imjijjmmmil...
-eiijijjjjiiijiiee
-ejjjjjjjjjjjjjjee
---
-mmmmmmmmmmmmmmmnr
-.mmmmmmmmmmmmmmm.
-..mmmmmiimmmmmm..
-...imjijjmmmili..
-eiijijjjjiiijiiee
-ejjjjjjjjjjjjjjee
---
-mmmmmmmmmmmmmmmnr
-.mmmmmmmmmmmmmmm.
-..mmmmmiimmmmmm..
-...imjijjmmmil...
-eiijijjjjiiijiiee
-ejjjjjjjjjjjjjjee
-SPRITE_END
-    )" 0
-    # smoke / sparks: scene-row scene-col drift height kind
-    SC_SOURCES=("7 18 -1 99 gsmoke" "7 20 -1 99 gsmoke" "7 22 0 99 gsmoke" "7 24 1 99 gsmoke" "7 27 1 99 gsmoke" "7 22 0 3 spark")
-}
-
-scene_pixt3() {
-    SC_W=22 SC_H=9
-    ui_set_palette "a35 b41 c47 d52 e94 f178 g180 h202 i220 j233 k235 l237 m239 n241 o243 p245 q249 r253 s255"
-    # the picture: 2 rows of the text below = 1 row of the terminal; a letter is a colour (see the palette above), . = nothing
-    SC_PIX=$(cat <<'EOF'
-......................
-.....lll..............
-....mlln..............
-..eekkfk..............
-...nerggn.............
-....reggg.............
-....rress.............
-....rrlesg............
-...krkllgg............
-...kkklss.e...........
-...kkkkss..eqqqqqqq...
-..kkkkkskqoaebcccbbao.
-..kkkkkkkplkloololllpp
-..kkkkkkkpkkkkkkkkkkkp
-..kkkkkkm.kkkkkkkkkkj.
-.kkkkkkkm..kkkhhkkkk..
-.kkkkkkkm.hihiiihkhhd.
-.kkkkkkk.diiiiiiiiiidd
-EOF
-)
-    # stir: 6 frames of 12x4 cells, every 2 tick(s), seq
-    ui_add_psprite 3 8 2 seq "$(cat <<'SPRITE_END'
-s...........
-sg..........
-gg..........
-s.e.........
-s..eqqqqqqq.
-kqoaebcccbaa
-kplkloololll
-kpkkkkkkkkkk
---
-s...........
-sg..........
-gg..........
-s...........
-s..qeeqqqqq.
-kqoabbcccbba
-kplkloololll
-kpkkkkkkkkkk
---
-s...........
-sg..........
-gg..........
-s...........
-s...qeqqqqq.
-kqoabbcccbba
-kplkloololll
-kpkkkkkkkkkk
---
-s...........
-sg..........
-gg..........
-s...........
-s...eeqqqqq.
-kqoabbcccbba
-kplkloololll
-kpkkkkkkkkkk
---
-s...........
-sg..........
-gg..........
-s...........
-s..qeqqqqqq.
-kqoabecccbba
-kplklollolll
-kpkkkkkkkkkk
---
-s...........
-sg..........
-gg..........
-s.e.........
-s..eqqqqqqq.
-kqoaeccccbba
-kplkllololll
-kpkkkkkkkkkk
-SPRITE_END
-    )"
-    # flames: 6 frames of 11x2 cells, every 1 tick(s), rand
-    ui_add_psprite 7 10 1 rand "$(cat <<'SPRITE_END'
-kkkkkkkkkkj
-.hkkhhkkkk.
-hihiiihkhhd
-iiiiiiiiiid
---
-kkkkkkkkkkj
-.hkkhhkkkk.
-hihiiihkhhd
-iiiiiiiiiid
---
-kkkkkkkkkkj
-.hkkhhkkkk.
-hihiiihkhhd
-iiiiiiiiiid
---
-kkkkkkkkkkj
-.hkkhhkkkk.
-hihiiihkhhd
-iiiiiiiiiid
---
-kkkkkkkkkkj
-.kkkhhkkkk.
-hihiiihkhhd
-iiiiiiiiiid
---
-kkkkkkkkkkj
-.kkkhhkkkk.
-hihiiihkhhd
-iiiiiiiiiid
-SPRITE_END
-    )" 0
-    # smoke / sparks: scene-row scene-col drift height kind
-    SC_SOURCES=("5 12 -1 99 gsmoke" "5 14 -1 99 gsmoke" "5 15 0 99 gsmoke" "5 17 1 99 gsmoke" "5 18 1 99 gsmoke" "5 15 0 2 spark")
-}
-
-# --demo: the same screen with made-up tasks, so you can watch Gandalf without installing anything
+# --demo: the same screen with made-up tasks, so you can watch the animation without installing anything
 DEMO_TASKS=("Updating package lists" "Upgrading installed packages" "Google Chrome" "Brave Browser" "Tor"
             "Discord" "Telegram Desktop" "Obsidian Markdown editor" "Sublime Text" "Terminator terminal"
             "LibreOffice" "Flameshot" "SecLists" "Go" "assetfinder" "QBITorrent"
@@ -2885,6 +2185,7 @@ fi
 # Add ECC (github.com/affaan-m/everything-claude-code) to Claude Code
 next_task "ECC plugin for Claude Code"
 install_ecc_plugin
+
 
 
 

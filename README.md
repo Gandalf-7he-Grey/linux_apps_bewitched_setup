@@ -26,7 +26,7 @@ This Bash script automates the process of setting up and installing various appl
 20. Installs Claude Code (if it is not installed yet).
 21. Adds [ECC (everything-claude-code)](https://github.com/affaan-m/everything-claude-code) to Claude Code as a plugin.
 
-While it works, Gandalf stirs his cauldron on the right side of the terminal, the output of the commands scrolls on the left and a progress bar on the last line shows how much of the script is done.
+While it works, a picture of the old wizard is shown on the right half of the terminal, the output of the commands scrolls on the left half and a progress bar on the last line shows how much of the script is done. There are 4 pictures: every run shows a random one, but never the same one as the run before (the last one is remembered in `~/.cache/linux_apps_setup_wizard/last_picture`). They are drawn with coloured half-block characters, so they look like small photos in a terminal with true colour (most terminals) and a bit rougher with only 256 colours. The picture is as big as the right half allows. It needs a UTF-8 terminal and at least about 70 columns x 13 rows. In a smaller or simpler terminal only the output and the progress bar are shown.
 
 The script also:
 
@@ -58,7 +58,8 @@ Options (optional):
 
 - `--demo` plays the animation with fake tasks, nothing is installed.
 - `--no-animation` plain text output, no picture and no progress bar.
-- `--stacked` picture on top and output below it (the old layout).
+
+The pictures are made beforehand and stored (compressed) inside the script, so nothing extra is installed to show them. `tools/render_wizard_art.py` (Python 3 with Pillow) makes them again from square photos and writes them into the script, for example: `python3 tools/render_wizard_art.py --source laptop=photo1.jpg --source ak=photo2.jpg --update linux_apps_setup_wizard.sh` (`--source NAME=PHOTO@x0,y0,x1,y1` cuts a photo square first).
 
 ---
 

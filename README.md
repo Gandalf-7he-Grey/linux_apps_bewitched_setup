@@ -1,4 +1,4 @@
-# [Linux Apps Setup Witchcraft](https://github.com/Gandalf-7he-Grey/linux_apps_bewitched_setup/blob/root/README.md#linux-setup-witchcraft) v4.0.0
+# [Linux Apps Setup Witchcraft](https://github.com/Gandalf-7he-Grey/linux_apps_bewitched_setup/blob/root/README.md#linux-setup-witchcraft) v4.1.0
 
 ### [Introduction](https://github.com/Gandalf-7he-Grey/linux_apps_bewitched_setup/blob/root/README.md#introduction) 
 
@@ -8,7 +8,7 @@ This Bash script automates the process of setting up and installing various appl
 2. Fixes any broken dependencies.
 3. Downloads and installs Google Chrome.
 4. Downloads and installs Brave browser.
-5. Downloads and extracts the Tor Browser.
+5. Installs Tor and the Tor Browser launcher.
 6. Downloads and installs Yandex browser.
 7. Downloads and installs Discord.
 8. Downloads and installs Telegram Desktop.
@@ -26,7 +26,7 @@ This Bash script automates the process of setting up and installing various appl
 20. Installs Claude Code (if it is not installed yet).
 21. Adds [ECC (everything-claude-code)](https://github.com/affaan-m/everything-claude-code) to Claude Code as a plugin.
 
-While it works, Gandalf stirs his cauldron on the right side of the terminal, the output of the commands scrolls on the left and a progress bar on the last line shows how much of the script is done.
+You do not have to install all of it: [you choose which apps to install](#choosing-what-to-install), in a menu or with `--include` / `--exclude`.
 
 The script also:
 
@@ -54,17 +54,94 @@ The script also:
     
     > sudo bash linux_apps_setup_wizard.sh
 
+    A menu opens first, where you choose what to install (see below).
+
 Options (optional):
 
-- `--demo` plays the animation with fake tasks, nothing is installed.
-- `--no-animation` plain text output, no picture and no progress bar.
-- `--stacked` picture on top and output below it (the old layout).
+- `--include LIST` install only these apps.
+- `--exclude LIST` install everything except these apps.
+- `--all` install everything without opening the menu.
+- `--list` shows the app names you can use in a list and exits.
+- `--dry-run` shows what would be installed and exits, nothing is installed.
+- `--demo` runs fake tasks (one for each chosen app), nothing is installed.
+- `--no-animation` plain text output, no progress bar.
+- `-h`, `--help` shows the help.
+
+---
+
+### [Choosing what to install](https://github.com/Gandalf-7he-Grey/linux_apps_bewitched_setup/blob/root/README.md#choosing-what-to-install)
+
+**The menu.** If you run the script without `--include`, `--exclude` or `--all`, a dialog box like the ones `apt` shows opens in the terminal: a blue screen, a grey window with a red title, the list of apps and the `< Apply >` / `< Cancel >` buttons.
+
+```
++---------------------| Linux apps setup wizard v4.1.0 |---------------------+
+|                                                                            |
+|   Which apps should be installed?                                          |
+|   Arrows move  Space tick  a all  n none  q quit                           |
+|                                                                            |
+|     [-] Select all                                                     ^   |
+|     [*] System update and upgrade   apt update + apt upgrade           #   |
+|     [ ] Google Chrome               web browser                        :   |
+|     ...                                                                v   |
+|   2 of 20 selected                                                         |
+|                                                                            |
+|                        < Apply >      < Cancel >                           |
+|                                                                            |
++----------------------------------------------------------------------------+
+```
+
+- **Up / Down** arrows move the selector, **Enter** (or Space) ticks or unticks the box under it.
+- **Select all** is the first entry. Press Enter on it to tick every app (press it again to untick them all). It shows `[-]` while only some apps are ticked. A ticked app shows `[*]`.
+- Go down to **Apply** and press Enter to start. **Cancel** (or `q`, Esc, Ctrl+C) leaves without installing anything. Apply does nothing until at least one app is ticked.
+- `a` ticks everything, `n` unticks everything, PageUp/PageDown/Home/End jump around. The list scrolls when the window is not tall enough (the scroll bar on its right shows where you are). In a narrow window the descriptions are left out of the list, and the one of the highlighted app is shown under it.
+- In a window smaller than 48 columns x 16 rows, or in a terminal that cannot draw the menu (`TERM=dumb`), the same question is asked as plain text: type the numbers of the apps, `all` or `q`.
+- If there is no terminal at all (a cron job, a CI run), there is nobody to ask and everything is installed, as in older versions. The menu talks to the terminal directly, so it also works when the script is piped into bash (`curl ... | sudo bash`) or when its output goes to a log (`sudo bash linux_apps_setup_wizard.sh 2>&1 | tee install.log`).
+
+**The options.** Use them when you know what you want (names are separated by commas and are not case sensitive; the options can be repeated):
+
+```
+sudo bash linux_apps_setup_wizard.sh --include chrome,brave,tor       # only these three
+sudo bash linux_apps_setup_wizard.sh --exclude discord,yandex         # everything except these
+sudo bash linux_apps_setup_wizard.sh --all --exclude update           # everything, but no system update
+sudo bash linux_apps_setup_wizard.sh --include chrome,brave,tor --exclude brave   # include picks, exclude then removes
+sudo bash linux_apps_setup_wizard.sh --dry-run --exclude discord      # only show the result
+```
+
+- `--include` starts from the apps you name, otherwise the start is every app. `--exclude` then takes apps out. An unknown name stops the script before anything is done. `--all` (everything) cannot be combined with `--include` (only these).
+- The system update is an app of its own (`update`), so installing a single app does not upgrade your whole system unless you include it.
+- Some apps need another one: `assetfinder` needs `go` and `ecc` needs `claude-code`. If you choose such an app and the other one is not installed yet, it is added to the list (the script says so). If you excluded the other one, the app is skipped with a warning instead.
+
+| Name | App |
+|------|-----|
+| `update` | system update and upgrade |
+| `chrome` | Google Chrome |
+| `brave` | Brave Browser |
+| `tor` | Tor and the Tor Browser launcher |
+| `discord` | Discord |
+| `telegram` | Telegram Desktop |
+| `obsidian` | Obsidian |
+| `sublime` | Sublime Text |
+| `terminator` | Terminator |
+| `libreoffice` | LibreOffice |
+| `flameshot` | Flameshot |
+| `rockyou` | unpacks rockyou.txt |
+| `seclists` | SecLists |
+| `go` | Go |
+| `assetfinder` | assetfinder (needs Go) |
+| `qbittorrent` | qBittorrent |
+| `yandex` | Yandex Browser |
+| `claude-desktop` | Claude Desktop |
+| `claude-code` | Claude Code |
+| `ecc` | ECC plugin for Claude Code (needs Claude Code) |
+
+`--list` prints the same names. To add an app, add a line to `APP_TABLE` at the top of the script and write an `app_<name>` function for it (see the existing ones).
+
 
 ---
 
 ### [Claude Desktop and ECC](https://github.com/Gandalf-7he-Grey/linux_apps_bewitched_setup/blob/root/README.md#claude-desktop-and-ecc)
 
-The last three steps set up Claude:
+The last three apps (`claude-desktop`, `claude-code`, `ecc`) set up Claude:
 
 - **Claude Desktop** is Anthropic's official desktop app for Linux (beta). It is installed from Anthropic's apt repository, so `sudo apt update && sudo apt upgrade` keeps it up to date. The repository's signing key is only trusted if it is the one key with the fingerprint Anthropic publishes for it.
     - It needs Debian 12+ or Ubuntu 22.04+ on x86_64 or arm64. Other Debian-based systems (Kali, for example) may work but are not officially tested by Anthropic.

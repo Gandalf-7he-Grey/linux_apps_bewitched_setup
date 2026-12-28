@@ -65,7 +65,42 @@ Options (optional):
 - `--dry-run` shows what would be installed and exits, nothing is installed.
 - `--demo` runs fake tasks (one for each chosen app), nothing is installed.
 - `--no-animation` plain text output, no progress bar.
+- `--no-game` a still picture instead of the game while installing.
 - `-h`, `--help` shows the help.
+
+---
+
+### [The Ember Ring](https://github.com/Gandalf-7he-Grey/linux_apps_bewitched_setup/blob/root/README.md#the-ember-ring)
+
+While the apps install, their output scrolls on the left of the terminal and a little game runs on the right, which gets the larger part of the width. You are Orrin Lampwright, an old wizard in grey, with white hair, a long white beard and a long wooden staff that glows blue, in a dwarven forge cave, and you have three hearts. Orcs climb at you out of pits in the floor and gates in the walls.
+
+The cave is much larger than the screen (several screens wide and high), and the view follows Orrin as he runs. A small red mark at the edge shows an orc that is still out of sight. The colour of the floor tells you where you are:
+
+| Part | What is there |
+|---|---|
+| Middle, where you start | A ring of lava with four bridges |
+| North (blue floor) | A hall of columns |
+| South (brown floor) | Rows of low tombs |
+| West (green floor) | A grove of crystals |
+| East (red floor) | A river of lava with three bridges |
+
+Walls, columns and crystals stop both walkers and magic. Lava and tombs stop walkers only, so magic flies over them.
+
+The picture is made of small coloured blocks, so more characters mean that you see more of the cave: make the terminal window large, or make its font smaller (`Ctrl` + `-` in most terminals, also while you play).
+
+| Control | What Orrin does |
+|---|---|
+| Left click | Shoots a magic ball in that direction |
+| Right click | Runs to that spot |
+| Arrows or `W` `A` `S` `D` | Also run. Use these if your terminal opens its own menu on a right click (Kali's `qterminal` does) |
+| `P` | Pause |
+| `Ctrl+C` | Stops the installation, as before |
+
+- Nothing happens until your first click or arrow key. If you never touch the game, the script ends as soon as the installation does.
+- If you are playing when the installation finishes, you can go on: `Q` leaves, and it also leaves after 30 seconds without input.
+- Like the rest of the script, the game is written in bash only. It needs bash 5 or newer (Debian, Ubuntu and Kali have it), a wide enough terminal and the script started with `sudo` (or `--demo`). Otherwise the right side shows a still picture.
+- While you play, the game uses part of one CPU core. It runs at low priority, so the installation comes first.
+- To try it without installing anything: `DEMO_DELAY=2 bash linux_apps_setup_wizard.sh --demo --all`
 
 ---
 

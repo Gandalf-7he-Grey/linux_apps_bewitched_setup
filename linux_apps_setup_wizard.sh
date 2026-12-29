@@ -2,7 +2,7 @@
 # Installs a set of apps and tools while a picture of an old wizard is shown on screen. Apps that are
 # already installed are skipped, every step that fails is tried a second time, failures are
 # logged to error_log.txt and everything is summarized at the end.
-VERSION="4.1.0"
+VERSION="4.2.0"
 echo -e "\e[91mlinux_apps_setup_wizard_v${VERSION}\e[0m"
 
 # ----------------------------------------------------------------------------
@@ -71,7 +71,6 @@ What to install:
 
 Other options:
   --no-animation   plain text output: no animation and no progress bar
-  --no-game        a still picture instead of the game while installing
   --demo           play the animation with fake tasks (nothing is installed)
   -h, --help       show this help
 
@@ -111,12 +110,11 @@ add_names() {
     if [[ $option == --include ]]; then INCLUDE_GIVEN=1; else EXCLUDE_GIVEN=1; fi
 }
 
-DEMO=0; DRY_RUN=0; ASSUME_ALL=0; NO_GAME=0
+DEMO=0; DRY_RUN=0; ASSUME_ALL=0
 while (( $# )); do
     case "$1" in
         --no-animation) NO_ANIMATION=1 ;;
         --demo)         DEMO=1 ;;
-        --no-game)      NO_GAME=1 ;;
         --dry-run)      DRY_RUN=1 ;;
         --all)          ASSUME_ALL=1 ;;
         --list)         print_app_list; exit 0 ;;
@@ -387,11 +385,7 @@ LAYOUT=plain         # side: output on the left, picture on the right / plain: n
 ART_NAME=none        # which picture in which size is on screen (picture:stored size:columns), none = no picture
 ART_LOADED=""        # the picture that is loaded in ART_ROWS
 ART_IMG=0            # which picture this run shows (see ui_pick_picture)
-ART_PICKED=0         # 1 once it has been chosen
-ART_STATE_DIR="${ART_STATE_DIR:-${HOME:-/nonexistent}/.cache/linux_apps_setup_wizard}"   # remembers the picture of the last run
 ART_MIN_LEFT=34      # narrowest output panel that still reads well
-GAME_ON=0            # 1 while the game has the right side of the screen
-GAME_PID=""; GAME_STTY=""; GAME_GEN=0
 PANEL_POLL="${PANEL_POLL:-0.1}"    # seconds the output panel waits for new text before it looks at the layout again
 
 # One letter per colour of the picture's palette (the same 64 letters the renderer uses)
@@ -406,21 +400,61 @@ ui_art_ok() {
     [[ $TERM == *256color* || $COLORTERM == truecolor || $COLORTERM == 24bit ]]
 }
 
-# Choose the picture of this run: a random one, but never the one of the last run (that one is kept in a small file)
-ui_pick_picture() {
-    local n=${#WIZARD_ART_NAMES[@]} last=-1 file=$ART_STATE_DIR/last_picture seed=${EPOCHREALTIME//[!0-9]/}
-    RANDOM=$(( $$ ^ ${seed:-0} ))                       # a new start for the random numbers every run
-    if [[ -f $file && ! -L $file ]]; then { read -r last < "$file"; } 2> /dev/null; fi
-    [[ $last =~ ^[0-9]+$ ]] || last=-1
-    if (( last >= 0 && last < n && n > 1 )); then
-        ART_IMG=$(( (last + 1 + RANDOM % (n - 1)) % n ))
-    else
-        ART_IMG=$(( RANDOM % n ))
-    fi
-    ART_PICKED=1
-    if [[ ! -L $file && ! -L $ART_STATE_DIR ]]; then
-        { mkdir -p "$ART_STATE_DIR" && printf '%s\n' "$ART_IMG" > "$file"; } 2> /dev/null || true
-    fi
+# The picture of this run
+ui_pick_picture() { ART_IMG=0; }       # the wizard at his laptop (the other stored pictures are not shown)
+
+# The typing: in every frame some fingers of one hand are lifted a little. The boxes are "x0 x1 y0 y1" in the 104-pixel picture,
+# three groups of fingers; only that hand is drawn again.
+ART_HANDS=("35 53 78 98")     # the other hand stays still
+ART_FINGERS=("35 42 86 96" "42 50 86 97" "42 53 78 87")
+ART_TYPING=("" "0" "1" "0 2" "1" "2" "0")     # which groups are up, frame after frame
+ART_SEG_ROW=(); ART_SEG_COL=(); ART_SEG=()
+
+ui_row_part() {   # ui_row_part top bottom from to: half blocks for those columns of two pixel rows, in REPLY
+    local -i x t b
+    local key last=""
+    REPLY=""
+    for (( x = $3; x < $4; x++ )); do
+        t=${idx[${1:x:1}]}; b=${idx[${2:x:1}]}
+        key="$t;$b"
+        if [[ $key != "$last" ]]; then REPLY+=$'\e['${fg[t]}';'${bg[b]}m; last=$key; fi
+        REPLY+="▀"
+    done
+    REPLY+=$'\e[0m'
+}
+
+ui_load_typing() {   # part of ui_load_art (uses its variables): the two hands in every frame
+    local -a cur
+    local -i f k r x y x0 x1 y0 y1 nseg d=$(( (3 * n + 52) / 104 ))
+    local box g new old
+    (( d < 1 )) && d=1
+    ART_SEG_ROW=(); ART_SEG_COL=(); ART_SEG=()
+    local -a upto
+    for box in "${ART_HANDS[@]}"; do                     # the character rows each hand covers
+        read -r x0 x1 y0 y1 <<< "$box"
+        for (( r = y0 * n / 104 / 2; r <= (y1 * n / 104) / 2 && r < n / 2; r++ )); do
+            ART_SEG_ROW+=("$r"); ART_SEG_COL+=($(( x0 * n / 104 ))); upto+=($(( (x1 * n + 103) / 104 )))
+        done
+    done
+    nseg=${#ART_SEG_ROW[@]}
+    for (( f = 0; f < ${#ART_TYPING[@]}; f++ )); do
+        cur=("${pix[@]}")
+        for g in ${ART_TYPING[f]}; do                    # lift: take the pixel from just below, only where it is light
+            read -r x0 x1 y0 y1 <<< "${ART_FINGERS[g]}"
+            for (( y = y0 * n / 104; y < y1 * n / 104 && y + d < n; y++ )); do
+                for (( x = x0 * n / 104; x < x1 * n / 104; x++ )); do
+                    new=${pix[y + d]:x:1}; old=${pix[y]:x:1}
+                    if (( lum[idx[$new]] > 125 || lum[idx[$old]] > 125 )); then cur[y]=${cur[y]:0:x}$new${cur[y]:x+1}; fi
+                done
+            done
+        done
+        for (( k = 0; k < nseg; k++ )); do
+            r=${ART_SEG_ROW[k]}
+            ui_row_part "${cur[2 * r]}" "${cur[2 * r + 1]}" "${ART_SEG_COL[k]}" "${upto[k]}"
+            ART_SEG[f * nseg + k]=$REPLY
+        done
+    done
+    ART_N=${#ART_TYPING[@]}
 }
 
 # Big enough for the side-by-side layout (output on the left, the picture on the right)?
@@ -454,9 +488,9 @@ ui_art_set() {
 # Decode the picture (decompress, scale it down to the size that fits, make one string per terminal row)  ->  ART_ROWS ART_N
 # Every character is an upper half block: the text colour is the upper pixel, the background colour the lower one.
 ui_load_art() {
-    local -a lines fg bg sxs
+    local -a lines fg bg sxs lum
     local -A idx=()
-    local img src n i x r pr pg pb pn top bot t b key last row palette cols rows frames truecolor=0
+    local img src n i x r pr pg pb pn top row palette cols rows frames truecolor=0
     [[ $ART_LOADED == "$ART_NAME" ]] && return 0
     ART_ROWS=(); ART_LOADED=""
     IFS=: read -r img src n <<< "$ART_NAME"
@@ -468,22 +502,24 @@ ui_load_art() {
     for (( i = 0; i < palette; i++ )); do
         read -r pr pg pb pn <<< "${lines[1 + i]}"
         idx[${ART_ALPHABET:i:1}]=$i
+        lum[i]=$(( (pr + pg + pb) / 3 ))
         if (( truecolor )); then fg[i]="38;2;$pr;$pg;$pb"; bg[i]="48;2;$pr;$pg;$pb"
         else fg[i]="38;5;$pn"; bg[i]="48;5;$pn"; fi
     done
     for (( x = 0; x < n; x++ )); do sxs[x]=$(( x * src / n )); done      # the nearest pixel of the stored picture
+    local -a pix
+    for (( r = 0; r < n; r++ )); do
+        top=${lines[1 + palette + r * src / n]}; row=""
+        for (( x = 0; x < n; x++ )); do row+=${top:sxs[x]:1}; done
+        pix[r]=$row
+    done
     for (( r = 0; r < n / 2; r++ )); do
-        top=${lines[1 + palette + 2 * r * src / n]}; bot=${lines[1 + palette + (2 * r + 1) * src / n]}
-        row=""; last=""
-        for (( x = 0; x < n; x++ )); do
-            t=${idx[${top:sxs[x]:1}]}; b=${idx[${bot:sxs[x]:1}]}
-            key="$t;$b"
-            if [[ $key != "$last" ]]; then row+=$'\e['${fg[t]}';'${bg[b]}m; last=$key; fi
-            row+="▀"
-        done
-        ART_ROWS[r]=$row$'\e[0m'
+        ui_row_part "${pix[2 * r]}" "${pix[2 * r + 1]}" 0 "$n"
+        ART_ROWS[r]=$REPLY
     done
     ART_W=$n; ART_H=$(( n / 2 )); ART_N=1
+    ART_SEG_ROW=(); ART_SEG_COL=(); ART_SEG=()
+    (( img == 0 )) && ui_load_typing
     ART_LOADED=$ART_NAME
 }
 
@@ -497,13 +533,10 @@ ui_layout_plain() {
     REGION_TOP=1; REGION_BOT=$(( L - 1 ))
 }
 
-# Side by side: the output panel on the left, a thin divider, the picture or the game on the right.
+# Side by side: the output panel on the left, a thin divider, the picture on the right.
 ui_layout_side() {
     if ui_side_pick && ui_load_art; then
         LP_W=$(( C / 2 - 1 ))
-        if (( NO_GAME == 0 && (EUID == 0 || DEMO) )); then      # the game gets three fifths of the width
-            LP_W=$(( C * 2 / 5 > ART_MIN_LEFT ? C * 2 / 5 : ART_MIN_LEFT ))
-        fi
         RP_COL=$(( LP_W + 2 )); RP_W=$(( C - LP_W - 1 ))
         ART_ROW0=$(( 1 + (L - 1 - ART_H) / 2 )); ART_COL0=$(( RP_COL + (RP_W - ART_W) / 2 ))
     else                                                # too small for the picture: only the output, over the whole width
@@ -604,17 +637,19 @@ ui_draw_static_side() {
 
 # One screen update: draws the picture once (a screen update that finds it on screen does nothing) Only the rows that differ from the last picture are drawn.
 ui_tick() {
-    local f r prev=$ART_LAST row
-    (( GAME_ON )) && return 0                           # the game draws in that place itself
+    local f r k nseg=${#ART_SEG_ROW[@]} prev=$ART_LAST
     [[ $ART_NAME == none ]] && return 0
     f=$(( $1 % ART_N ))
     (( f == prev )) && return 0
     ART_LAST=$f
     ui_begin
-    for (( r = 0; r < ART_H; r++ )); do
-        row=${ART_ROWS[f * ART_H + r]}
-        if (( prev >= 0 )) && [[ $row == "${ART_ROWS[prev * ART_H + r]}" ]]; then continue; fi
-        ui_add "${ESC}[$(( ART_ROW0 + r ));${ART_COL0}H${row}"
+    if (( prev < 0 )); then                             # nothing is there yet: the whole picture, hands at rest
+        for (( r = 0; r < ART_H; r++ )); do ui_add "${ESC}[$(( ART_ROW0 + r ));${ART_COL0}H${ART_ROWS[r]}"; done
+        prev=0
+    fi
+    for (( k = 0; k < nseg; k++ )); do                  # then only what the fingers changed
+        [[ ${ART_SEG[f * nseg + k]} == "${ART_SEG[prev * nseg + k]}" ]] && continue
+        ui_add "${ESC}[$(( ART_ROW0 + ART_SEG_ROW[k] ));$(( ART_COL0 + ART_SEG_COL[k] ))H${ART_SEG[f * nseg + k]}"
     done
     ui_end
 }
@@ -810,7 +845,6 @@ ui_restore_terminal() {
 
 # When the script ends the picture is drawn once more (a resize may have wiped it) (side-by-side layout)
 ui_final_frame() {
-    (( GAME_ON )) && return 0                           # leave the game's last screen standing
     [[ $LAYOUT == side && $ART_NAME != none ]] || return 0
     ui_draw_static_side resize
     ART_LAST=-1
@@ -840,12 +874,10 @@ ui_animator() {
                 else
                     ui_draw_static full
                 fi
-                ui_publish_game
                 ui_tick "$t"
             fi
         fi
     done
-    (( GAME_ON )) && ui_game_restore
     ui_final_frame
     ui_restore_terminal            # the main script died without cleaning up
 }
@@ -864,1104 +896,11 @@ next_task() {
 
 # Everything done: bar to 100%
 ui_finish() {
-    (( UI_ACTIVE && GAME_ON )) && printf '%s\n' $(( SECONDS - UI_START )) > "$UI_DIR/elapsed"
     if (( ${#FAILED_STEPS[@]} > 0 )); then
         ui_set_state "$TOTAL_TASKS" "Finished, ${#FAILED_STEPS[@]} step(s) failed"
     else
         ui_set_state "$TOTAL_TASKS" "Finished"
     fi
-}
-
-# ---- the Ember Ring game on the right side of the screen (instead of the picture) ----
-# Only in the foreground: changing the keyboard settings from the background would stop the script.
-ui_in_foreground() {
-    local stat pgrp tpgid
-    { read -r stat < "/proc/$$/stat"; } 2> /dev/null || return 1
-    read -r _ _ pgrp _ _ tpgid _ <<< "${stat##*) }"
-    [[ $pgrp == "$tpgid" ]]
-}
-
-# Only when this script is root (or with --demo): without that, a "sudo" inside a step could ask for the password
-# on the same keyboard the game is reading.
-ui_game_possible() {
-    (( NO_GAME == 0 && (EUID == 0 || DEMO) )) || return 1
-    [[ $LAYOUT == side && $ART_NAME != none ]] || return 1
-    ui_in_foreground || return 1
-    (( BASH_VERSINFO[0] >= 5 )) && { : < /dev/tty; } 2> /dev/null      # the game keeps time with EPOCHREALTIME
-}
-
-# ---- The Ember Ring: the game, in bash alone ----------------------------------------------------------------
-# It runs in its own background shell, draws into the right side of the screen and reads clicks from the
-# terminal. All its variables are locals of dd_main, which the functions it calls can see and change.
-# Positions are in hundredths of a "unit" (250 to a picture pixel), times in milliseconds. The picture is
-# made of half blocks, so every character holds two pixels: the arrays ending in T are the upper ones and
-# those ending in B (and U) the lower ones, all indexed by character cell of the cave; SEEN and TXT, which
-# say what is on the screen, are indexed by character cell of the field.
-
-# ---- arithmetic ----
-dd_hyp() {   # dd_hyp dx dy: the length of that line, in R
-    local -i a b n
-    (( a = $1 < 0 ? -($1) : $1, b = $2 < 0 ? -($2) : $2, n = a*a + b*b, a += b ))
-    if (( a )); then
-        while (( b = (a + n / a) / 2, b < a )); do (( a = b )); done
-    fi
-    R=$a
-}
-
-dd_root() {   # dd_root n: the whole square root, in R
-    local -i n=$1 a b
-    (( a = n > 0 ? n : 0 ))
-    if (( a )); then
-        while (( b = (a + n / a) / 2, b < a )); do (( a = b )); done
-    fi
-    R=$a
-}
-
-dd_toward() {   # dd_toward x y tx ty squash: direction (UX UY, in thousandths) and distance (DIST)
-    local -i dx dy
-    (( dx = $3 - $1, dy = ($4 - $2) * 100 / $5 ))
-    dd_hyp $dx $dy
-    DIST=$R
-    if (( R )); then (( UX = dx * 1000 / R, UY = dy * 1000 / R )); else UX=0 UY=0; fi
-}
-
-# ---- the Ember Ring: a cave seen from high above, larger than the field, which shows a part of it ----
-dd_fill() {   # dd_fill column row wide high kind: a block of tiles
-    local -i c r
-    for (( r = $2; r < $2 + $4; r++ )); do
-        for (( c = $1; c < $1 + $3; c++ )); do
-            (( c >= 0 && c < MW && r >= 0 && r < MH )) && TILE[r * MW + c]=$5
-        done
-    done
-}
-
-dd_place() {   # dd_place column row wide high kind: the same, but only where all of it is still plain floor
-    local -i c r
-    for (( r = $2; r < $2 + $4; r++ )); do
-        for (( c = $1; c < $1 + $3; c++ )); do (( TILE[r * MW + c] )) && return; done
-    done
-    dd_fill "$@"
-}
-
-dd_level() {   # the cave, about three views wide and high, in tiles of four pixels: 0 floor, 1 rock, 2 lava,
-               # 3 bridge, 4 column, 5 a gate in the wall, 6 tomb, 7 crystal, 8 a pit the orcs climb out of
-    local -i c r i k x y e cx cy rc
-    (( cx = MW / 2, cy = MH / 2 ))
-    TILE=() SOLID=() STOPS=() GATEX=() GATEY=()
-    for (( i = 0; i < MW * MH; i++ )); do
-        (( c = i % MW, r = i / MW, x = c < MW - 1 - c ? c : MW - 1 - c, y = r < MH - 1 - r ? r : MH - 1 - r,
-           TILE[i] = x < 2 || y < 2 || r < 4 || x + y < 6 ))  # the far wall is the thickest
-    done
-    for (( r = cy - 7; r <= cy + 7; r++ )); do                    # the middle: a ring of lava with four bridges
-        for (( c = cx - 9; c <= cx + 9; c++ )); do
-            (( x = 2 * c + 1 - MW, y = 2 * r + 1 - MH, e = x * x * 1000000 / 256 + y * y * 1000000 / 144 ))
-            (( e > 360000 && e <= 1000000 )) && (( TILE[r * MW + c] = x >= -2 && x <= 2 || y >= -2 && y <= 2 ? 3 : 2 ))
-        done
-    done
-    (( rc = MW * 3 / 4 ))
-    for (( r = 9; r < MH - 9; r++ )); do                          # east: a river of lava with three bridges
-        (( y = r > cy ? r - cy : cy - r, k = y <= 1 || y >= 8 && y <= 9 ? 3 : 2 ))
-        dd_fill $rc $r 3 1 $k
-    done
-    for x in $(( MW / 6 )) $cx $(( MW * 7 / 8 )); do              # eight pits about the floor
-        for y in $(( MH / 6 )) $cy $(( MH * 5 / 6 )); do
-            (( x == cx && y == cy )) && continue
-            dd_fill $x $y 2 2 8
-            GATEX+=($(( (x + 1) * TW ))) GATEY+=($(( (y + 1) * TH )))
-        done
-    done
-    for x in $(( MW / 3 )) $(( MW * 2 / 3 )); do                  # and eight gates in the walls
-        dd_fill $(( x - 1 )) 2 2 2 5
-        dd_fill $(( x - 1 )) $(( MH - 2 )) 2 2 5
-        dd_fill $(( x - 1 )) 4 2 2 0
-        dd_fill $(( x - 1 )) $(( MH - 4 )) 2 2 0
-        GATEX+=($(( x * TW )) $(( x * TW ))) GATEY+=($(( 5 * TH )) $(( (MH - 3) * TH )))
-    done
-    for y in $(( MH / 3 )) $(( MH * 2 / 3 )); do
-        dd_fill 0 $(( y - 1 )) 2 2 5
-        dd_fill $(( MW - 2 )) $(( y - 1 )) 2 2 5
-        dd_fill 2 $(( y - 1 )) 2 2 0
-        dd_fill $(( MW - 4 )) $(( y - 1 )) 2 2 0
-        GATEX+=($(( 3 * TW )) $(( (MW - 3) * TW ))) GATEY+=($(( y * TH )) $(( y * TH )))
-    done
-    for (( r = 6; r <= cy - 10; r += 7 )); do                     # north: a hall of columns
-        for (( c = 9; c < MW - 10; c += 9 )); do dd_place $c $r 2 2 4; done
-    done
-    for (( r = MH - 8; r >= cy + 9; r -= 6 )); do                 # south: rows of tombs
-        for (( c = 7 + r % 2 * 4; c < MW - 12; c += 11 )); do dd_place $c $r 4 2 6; done
-    done
-    for (( i = 0; i < 10; i++ )); do                              # west: a grove of crystals
-        dd_place $(( 5 + i * 7 % (cx - 17) )) $(( cy - 9 + i * 5 % 19 )) 2 $(( 1 + i % 2 )) 7
-    done
-    for (( i = 0; i < MW * MH; i++ )); do
-        (( k = TILE[i], SOLID[i] = k == 1 || k == 2 || k >= 4 && k <= 7,
-           STOPS[i] = k == 1 || k == 4 || k == 5 || k == 7 ))     # magic flies over lava and low tombs
-    done
-}
-
-dd_open_near() {   # dd_open_near x y: that point if one can stand there, else the middle of a free tile close by
-    local -i x=$1 y=$2 col row rad c r d mx my best=-1
-    (( x < TW && (x = TW), x > WW - TW && (x = WW - TW), y < TH && (y = TH), y > WH - TH && (y = WH - TH),
-       col = x / TW, row = y / TH ))
-    if (( !SOLID[row * MW + col] )); then SX=$x SY=$y; return; fi
-    for (( rad = 1; rad < MW && best < 0; rad++ )); do            # look in wider and wider squares around it
-        for (( r = row - rad; r <= row + rad; r++ )); do
-            (( r >= 0 && r < MH )) || continue
-            for (( c = col - rad; c <= col + rad; c += r == row - rad || r == row + rad ? 1 : 2 * rad )); do
-                (( c >= 0 && c < MW && !SOLID[r * MW + c] )) || continue
-                (( mx = c * TW + TW / 2, my = r * TH + TH / 2, d = (mx - x) * (mx - x) + (my - y) * (my - y) ))
-                (( best < 0 || d < best )) && (( best = d, SX = mx, SY = my ))
-            done
-        done
-    done
-}
-
-dd_flow() {   # dd_flow name queue count: take the way kept in name (steps plus one, 0: not reached) up to "count"
-              # tiles further, from those waiting in queue; true when it is done. It goes on from HEAD, and stops a
-              # little after it has reached every tile marked in WANT, of which there are LEFT
-    local -n far=$1 queue=$2
-    local -i head=HEAD c n last=HEAD+$3
-    local next
-    for (( ; head < ${#queue[@]} && head < last; head++ )); do
-        (( c = queue[head], n = far[c] + 1 ))
-        (( n > LIMIT )) && return 0
-        (( WANT[c] )) && (( WANT[c] = 0, --LEFT == 0 && (LIMIT = n + 3) ))
-        for next in $(( c - MW )) $(( c - 1 )) $(( c + 1 )) $(( c + MW )); do
-            (( SOLID[next] || far[next] )) && continue
-            far[next]=$n
-            queue+=($next)
-        done
-    done
-    HEAD=head
-    (( head >= ${#queue[@]} ))
-}
-
-dd_clear() {   # dd_clear x y tx ty: can one walk straight from here to there?
-    local -i x=$1 y=$2 dx dy n i
-    (( dx = $3 - x, dy = $4 - y, n = (dx < 0 ? -dx : dx) * 3 / TW + (dy < 0 ? -dy : dy) * 3 / TH + 1 ))
-    (( n <= 60 )) || return 1                                    # too far to look: go tile by tile
-    for (( i = 1; i <= n; i++ )); do
-        (( SOLID[(y + dy * i / n) / TH * MW + (x + dx * i / n) / TW] )) && return 1
-    done
-    return 0
-}
-
-dd_aim() {   # dd_aim x y tx ty steps: what to head for, straight there or the next tile on the way, in TX TY
-    local -n steps=$5
-    local -i here next best pick=-1 dc dr
-    if dd_clear $1 $2 $3 $4; then TX=$3 TY=$4; return; fi
-    (( here = $2 / TH * MW + $1 / TW, best = steps[here] ))
-    for dr in -1 0 1; do
-        for dc in -1 0 1; do
-            (( next = here + dr * MW + dc, steps[next] && steps[next] < best )) || continue
-            (( dr && dc && (SOLID[here + dc] || SOLID[here + dr * MW]) )) && continue      # no cutting corners
-            (( best = steps[next], pick = next ))
-        done
-    done
-    if (( pick < 0 )); then TX=$3 TY=$4; return; fi
-    (( TX = pick % MW * TW + TW / 2, TY = pick / MW * TH + TH / 2 ))
-}
-
-dd_go() {   # dd_go x y nx ny: take that step, or slide along whatever is in the way; where he ends up in SX SY
-    local -i x=$1 y=$2 nx=$3 ny=$4
-    if (( !SOLID[ny / TH * MW + nx / TW] )); then SX=$nx SY=$ny
-    elif (( !SOLID[y / TH * MW + nx / TW] )); then SX=$nx SY=$y
-    elif (( !SOLID[ny / TH * MW + x / TW] )); then SX=$x SY=$ny
-    else SX=$x SY=$y
-    fi
-}
-
-dd_goal() {   # dd_goal x y: send him as near to (x, y) as one can stand
-    local -a WANT=() steps
-    local -i LEFT=1 HEAD=0 LIMIT=200 at                         # its own, not those of the way the orcs take
-    dd_open_near $1 $2
-    (( GX = SX, GY = SY, WANT[WY / TH * MW + WX / TW] = 1, at = GY / TH * MW + GX / TW ))
-    FG=()
-    FG[at]=1 steps=($at)
-    dd_flow FG steps 100000
-}
-
-# ---- the rules ----
-dd_new() {   # a fresh game, waiting for the first click
-    dd_open_near $(( WW / 2 )) $(( WH / 2 ))
-    (( WX = SX, WY = SY, GX = SX, GY = SY, FACE = 0, HEARTS = 3, KILLS = 0, CLOCK = 0, NEXT_ORC = 500,
-       NEXT_SHOT = 0, SAFE_UNTIL = 0, FLOWAT = -1, BUSY = 0, CC = -1, MOVED = 1 ))
-    MODE=ready
-    OX=() OY=() OF=() OB=() BX=() BY=() BVX=() BVY=()
-    PX=() PY=() PZ=() PVX=() PVY=() PUP=() PC=() FLX=() FLY=() FLT=() FLK=()
-    dd_camera
-}
-
-dd_click() {   # dd_click button x y: left shoots at (x, y), right or middle sends him there
-    if [[ $MODE == fallen ]]; then
-        (( NOW - FELL < 1000 )) && return
-        dd_new                                  # the view it was made in is gone, so the click only restarts
-        dd_repaint
-        MODE=playing
-        return
-    fi
-    MODE=playing
-    if (( $1 )); then dd_goal $2 $3; return; fi
-    dd_toward $WX $(( WY - 1500 )) $2 $3 100
-    (( DIST && CLOCK >= NEXT_SHOT )) || return
-    (( BALL_N++, NEXT_SHOT = CLOCK + 200, FACE = UX >= 0 ? 0 : 1 ))
-    BX[BALL_N]=$WX BY[BALL_N]=$(( WY - 1500 )) BVX[BALL_N]=$(( UX * 12 )) BVY[BALL_N]=$(( UY * 12 ))
-    dd_flash $(( WX + UX * 3 / 4 )) $(( WY - 1500 + UY * 3 / 4 )) shot
-}
-
-dd_key() {   # keys for terminals that keep the right click for themselves: WASD and arrows run, P pauses
-    local -i dx=0 dy=0
-    case $1 in
-        p) if [[ $MODE == playing ]]; then MODE=paused; elif [[ $MODE == paused ]]; then MODE=playing; fi
-           return ;;
-        w) dy=-2500 ;; s) dy=2500 ;; a) dx=-2500 ;; d) dx=2500 ;;
-        *) return ;;
-    esac
-    [[ $MODE == ready || $MODE == playing ]] || return
-    dd_goal $(( WX + dx )) $(( WY + dy ))
-    MODE=playing
-}
-
-dd_walk() {
-    local -i reach
-    (( WX == GX && WY == GY )) && return
-    dd_aim $WX $WY $GX $GY FG
-    dd_toward $WX $WY $TX $TY 85
-    (( reach = 5000 * DT / 1000 ))
-    if (( DIST <= reach )); then
-        if (( TX == GX && TY == GY )); then (( WX = GX, WY = GY )); return; fi
-        dd_go $WX $WY $TX $TY
-    else
-        dd_go $WX $WY $(( WX + UX * reach / 1000 )) $(( WY + UY * reach * 85 / 100000 ))
-    fi
-    (( WX = SX, WY = SY, FACE = UX > 100 ? 0 : UX < -100 ? 1 : FACE ))
-}
-
-dd_spawn() {   # a new orc from a pit or gate just out of sight; they come faster the longer he lives
-    local -i wait i dx dy gx gy vw vh d best=-1 pick=0
-    local -a free=()
-    (( CLOCK < NEXT_ORC )) && return
-    (( wait = 1500 - CLOCK / 40, wait < 400 && (wait = 400), NEXT_ORC = CLOCK + wait * (70 + RANDOM % 61) / 100 ))
-    (( ${#OX[@]} >= 12 )) && return
-    (( vw = DW * 10000 / K, vh = DH * 10000 / K ))                 # the size of the view
-    for i in "${!GATEX[@]}"; do             # never one in view or close by: it must be seen coming before it bites
-        (( gx = GATEX[i] * K / 10000 - CC, gy = GATEY[i] * K / 20000 - CR ))
-        (( gx > -7 && gx < DW + 7 && gy > -1 && gy < DR + 7 )) && continue
-        (( dx = GATEX[i] - WX, dx < 0 && (dx = -dx), dy = GATEY[i] - WY, dy < 0 && (dy = -dy), d = dx + dy ))
-        (( d > 6000 && dx <= FARX && dy <= FARY )) || continue      # from further it would only give up
-        (( dx < vw * 13 / 10 && dy < vh * 13 / 10 )) && free+=($i)
-        (( best < 0 || d < best )) && (( best = d, pick = i ))     # none close by: the nearest of the rest
-    done
-    (( best >= 0 )) || return
-    (( ${#free[@]} )) && pick=${free[RANDOM % ${#free[@]}]}
-    (( ORC_N++ ))
-    OX[ORC_N]=${GATEX[pick]} OY[ORC_N]=${GATEY[pick]} OF[ORC_N]=0 OB[ORC_N]=$(( CLOCK + RANDOM % 900 ))
-}
-
-dd_chase() {   # the way to Orrin from where the orcs are, worked out a part at a time so that no frame waits long
-    local -i i at cell need=0
-    if (( !BUSY )); then
-        local -n known=$READY
-        (( cell = WY / TH * MW + WX / TW, need = cell != FLOWAT ))
-        for i in "${!OX[@]}"; do (( at = OY[i] / TH * MW + OX[i] / TW, known[at] || (need = 1) )); done
-        (( need )) || return
-        WANT=()
-        (( FLOWAT = cell, BUSY = 1, HEAD = 0, LIMIT = 200, LEFT = 0 ))
-        for i in "${!OX[@]}"; do
-            (( at = OY[i] / TH * MW + OX[i] / TW ))
-            (( WANT[at] )) || (( WANT[at] = 1, LEFT++ ))
-        done
-        local -n spare=$SPARE
-        spare=()
-        spare[cell]=1 TODO=($cell)
-    fi
-    dd_flow $SPARE TODO 350 || return
-    local ready=$READY
-    READY=$SPARE SPARE=$ready BUSY=0                             # the new way is ready: the old one is worked on next
-}
-
-dd_march() {
-    local -i i speed step weave p
-    for i in "${!OX[@]}"; do                                     # one left far behind gives up
-        (( (OX[i] - WX) * (OX[i] - WX) > FARX * FARX || (OY[i] - WY) * (OY[i] - WY) > FARY * FARY )) &&
-            unset "OX[$i]" "OY[$i]" "OF[$i]" "OB[$i]"
-    done
-    (( ${#OX[@]} )) || return
-    dd_chase
-    (( speed = 1800 + CLOCK / 70, speed > 3400 && (speed = 3400), step = speed * DT / 1000 ))
-    for i in "${!OX[@]}"; do
-        dd_aim ${OX[i]} ${OY[i]} $WX $WY $READY
-        dd_toward ${OX[i]} ${OY[i]} $TX $TY 85
-        weave=0                                                  # not all in one line on the straight run at him
-        if (( TX == WX && TY == WY )); then
-            (( p = (CLOCK * 3 + OB[i] * 7) % 6283,
-               weave = p < 1571 ? p * 350 / 1571 : p < 4712 ? 350 - (p - 1571) * 350 / 1571
-                                                            : (p - 4712) * 350 / 1571 - 350 ))
-        fi
-        dd_go ${OX[i]} ${OY[i]} $(( OX[i] + (UX - UY * weave / 1000) * step / 1000 )) \
-                                $(( OY[i] + (UY + UX * weave / 1000) * step * 85 / 100000 ))
-        (( OX[i] = SX, OY[i] = SY, OF[i] = UX > 150 ? 0 : UX < -150 ? 1 : OF[i] ))
-    done
-}
-
-dd_fight() {   # balls that hit orcs or stone, and orcs that reach him
-    local -i i o looks back x y dx dy hit stone
-    for i in "${!BX[@]}"; do
-        (( BX[i] += BVX[i] * DT / 1000, BY[i] += BVY[i] * DT / 1000, looks = (120 * DT + 3999) / 4000 ))
-        hit=-1 stone=0
-        for (( back = looks; back >= 0; back-- )); do           # look all along the way it came
-            (( x = BX[i] - BVX[i] * DT * back / (1000 * looks), y = BY[i] - BVY[i] * DT * back / (1000 * looks) ))
-            for o in "${!OX[@]}"; do
-                if (( OX[o] - x <= 1200 && x - OX[o] <= 1200 && OY[o] - 1300 - y <= 1400 && y - OY[o] + 1300 <= 1400 )); then
-                    hit=$o
-                    break
-                fi
-            done
-            (( hit >= 0 )) && break
-            (( x >= 0 && STOPS[(y + 1500) / TH * MW + x / TW] )) && { stone=1; break; }     # the floor under it
-        done
-        (( dx = x * K / 10000 - CC, dy = y * K / 20000 - CR ))
-        if (( hit >= 0 )); then
-            dd_show_kill ${OX[hit]} ${OY[hit]} $(( BVX[i] / 12 )) $(( BVY[i] / 12 ))
-            unset "OX[$hit]" "OY[$hit]" "OF[$hit]" "OB[$hit]"
-            (( KILLS++, KILLS > BEST && (BEST = KILLS) ))
-        elif (( stone )); then dd_flash $x $y spark
-        elif (( dx < -4 || dx > DW + 4 || dy < -4 || dy > DR + 4 )); then :      # it has flown out of sight
-        else continue
-        fi
-        unset "BX[$i]" "BY[$i]" "BVX[$i]" "BVY[$i]"
-    done
-    for o in "${!OX[@]}"; do
-        (( dx = OX[o] - WX, dy = (OY[o] - WY) * 12 / 10, dx*dx + dy*dy < 1960000 && CLOCK >= SAFE_UNTIL )) || continue
-        unset "OX[$o]" "OY[$o]" "OF[$o]" "OB[$o]"
-        (( HEARTS--, SAFE_UNTIL = CLOCK + 1500 ))
-        dd_show_hurt
-        break
-    done
-}
-
-dd_step() {   # one tick of the game
-    [[ $MODE == playing ]] || return
-    (( CLOCK += DT ))
-    dd_walk
-    dd_spawn
-    dd_march
-    dd_fight
-    (( HEARTS > 0 )) || { MODE=fallen; FELL=$NOW; }
-}
-
-# ---- flying pieces and flashes ----
-dd_code() {   # dd_code r g b: that colour the way this terminal wants it, in R
-    local -i r=$1 g=$2 b=$3 hi lo n
-    (( r > 255 && (r = 255), g > 255 && (g = 255), b > 255 && (b = 255) ))
-    if (( TRUECOLOR )); then R="2;$r;$g;$b"; return; fi
-    (( hi = r > g ? (r > b ? r : b) : (g > b ? g : b), lo = r < g ? (r < b ? r : b) : (g < b ? g : b) ))
-    if (( hi - lo < 24 )); then                                  # the grey ramp is finer than the colour cube
-        (( n = ((r + g + b) / 3 - 3) / 10, n < 0 && (n = 0), n > 23 && (n = 23), n += 232 ))
-    else
-        (( n = 16 + 36 * (r < 48 ? 0 : r < 115 ? 1 : (r - 35) / 40) + 6 * (g < 48 ? 0 : g < 115 ? 1 : (g - 35) / 40)
-               + (b < 48 ? 0 : b < 115 ? 1 : (b - 35) / 40) ))
-    fi
-    R="5;$n"
-}
-
-dd_inks() {   # the colours of the pieces that fly off
-    local -a rgb=("170 24 14" "230 50 30" "128 222 64" "240 232 200")
-    local -i i
-    local c
-    for i in "${!rgb[@]}"; do
-        c=(${rgb[i]})
-        dd_code ${c[0]} ${c[1]} ${c[2]}; PIECE[i]=$R
-    done
-}
-
-dd_flash() {   # dd_flash x y kind: a short burst of light
-    (( FLASH_N++ ))
-    FLX[FLASH_N]=$1 FLY[FLASH_N]=$2 FLT[FLASH_N]=0 FLK[FLASH_N]=$3
-}
-
-dd_throw() {   # dd_throw x y dx dy count: pieces that fly and are gone when they come down
-    local -a colours=(0 1 2 2 3)
-    local -i i
-    for (( i = 0; i < $5 && ${#PX[@]} < 24; i++ )); do
-        (( BIT_N++ ))
-        PX[BIT_N]=$1 PY[BIT_N]=$2 PZ[BIT_N]=$(( 300 + RANDOM % 600 )) PC[BIT_N]=${colours[RANDOM % 5]}
-        PVX[BIT_N]=$(( RANDOM % 5200 - 2600 + $3 * 26 / 10 ))
-        PVY[BIT_N]=$(( (RANDOM % 5200 - 2600 + $4 * 26 / 10) * 75 / 100 ))
-        PUP[BIT_N]=$(( 800 + RANDOM % 2600 ))
-    done
-}
-
-dd_effects() {   # move the flying pieces and let the flashes fade
-    local -i i
-    for i in "${!PX[@]}"; do
-        (( PX[i] += PVX[i] * DT / 1000, PY[i] += PVY[i] * DT / 1000, PZ[i] += PUP[i] * DT / 1000,
-           PUP[i] -= 95 * DT / 10 ))
-        (( PZ[i] > 0 )) && continue
-        unset "PX[$i]" "PY[$i]" "PZ[$i]" "PVX[$i]" "PVY[$i]" "PUP[$i]" "PC[$i]"
-    done
-    for i in "${!FLT[@]}"; do
-        (( FLT[i] += DT, FLT[i] < 220 )) && continue
-        unset "FLX[$i]" "FLY[$i]" "FLT[$i]" "FLK[$i]"
-    done
-}
-
-dd_show_kill() {   # dd_show_kill x y dx dy: an orc bursts
-    dd_throw $1 $2 $3 $4 5
-    dd_flash $1 $(( $2 - 1300 )) kill
-}
-
-dd_show_hurt() {
-    dd_throw $WX $WY 0 0 5
-    dd_flash $WX $(( WY - 1500 )) hurt
-}
-
-# ---- the floor: painted once for a size ----
-dd_paint() {   # the whole cave, tile by tile, in plain calm colours so that the small figures stand out.
-               # BT BB hold the upper and lower colour of every character of the cave, BG the character ready to send
-    local -i c r i j k w above below left right
-    local p0 p1 p2 p3 f pair top bottom
-    local -A INKT CELL
-    local -a spec=(                                             # letter r g b
-        "m 43 39 47" "M 50 46 54" "n 34 41 58" "N 40 48 66" "s 50 39 34" "S 58 46 39" "w 32 46 41" "W 38 54 48"
-        "e 52 35 39" "E 61 41 45" "D 23 20 27"                  # floors of the five parts, and the shade under a wall
-        "T 126 108 98" "F 82 66 60"                             # rock: its top and its face
-        "L 236 104 18" "l 112 36 10" "y 255 190 60"             # lava
-        "b 134 114 94" "R 190 170 150"                          # bridges
-        "H 204 200 216" "I 168 164 182" "C 128 124 144" "Q 80 76 94"       # columns
-        "G 34 6 6" "V 196 40 24"                                # gates in the wall
-        "t 150 146 160" "u 104 100 112" "v 62 58 70"            # tombs
-        "x 176 246 255" "z 70 178 214" "Z 34 92 134"            # crystals
-        "k 12 3 4" "p 140 36 22" )                              # pits
-    for pair in "${spec[@]}"; do
-        local -a one=($pair)
-        dd_code ${one[1]} ${one[2]} ${one[3]}; INKT[${one[0]}]=$R
-    done
-    BT=() BB=() BG=()
-    for (( i = 0; i < MW * MH; i++ )); do
-        (( c = i % MW, r = i / MW, k = TILE[i], above = r ? TILE[i - MW] : 1, below = r < MH - 1 ? TILE[i + MW] : 1,
-           left = c ? TILE[i - 1] : 1, right = c < MW - 1 ? TILE[i + 1] : 1 ))
-        if (( r < MH / 3 )); then f=n                            # the colour of the floor says where one is
-        elif (( r >= MH * 2 / 3 )); then f=s
-        elif (( c < MW / 3 )); then f=w
-        elif (( c >= MW * 2 / 3 )); then f=e
-        else f=m
-        fi
-        (( (c / 2 + r / 2) & 1 )) && f=${f^}
-        p1=$f$f$f$f p2=$f$f$f$f p3=$f$f$f$f p0=$p1
-        case $k in
-            0) (( above == 1 || above == 4 || above == 6 || above == 7 )) && p0=DDDD ;;
-            1) p0=TTTT p1=TTTT p2=TTTT p3=TTTT
-               (( below != 1 && below != 5 )) && p2=FFFF p3=FFFF ;;
-            2) p0=LLLL p1=LLLL p2=LLLL p3=LLLL
-               case $(( (c * 7 + r * 13 + c * r) % 6 )) in
-                   0) p1=LyLL ;;
-                   1) p2=LLyL ;;
-                   2) p3=yLLL ;;
-               esac
-               (( above != 2 )) && p0=llll ;;
-            3) p0=bbbb p1=bbbb p2=bbbb p3=bbbb
-               (( left == 2 )) && p0=R${p0:1} p1=R${p1:1} p2=R${p2:1} p3=R${p3:1}
-               (( right == 2 )) && p0=${p0:0:3}R p1=${p1:0:3}R p2=${p2:0:3}R p3=${p3:0:3}R
-               (( above == 2 )) && p0=RRRR
-               (( below == 2 )) && p3=RRRR ;;
-            4) p0=CCCC p1=CCCC p2=CCCC p3=CCCC
-               (( left != 4 )) && p0=ICCC p1=ICCC p2=ICCC p3=ICCC
-               (( above != 4 )) && p0=HHHH
-               (( below != 4 )) && p3=QQQQ ;;
-            5) p0=GGGG p1=GGGG p2=GGGG p3=GGGG
-               (( left != 5 )) && p0=VGGG p1=VGGG p2=VGGG p3=VGGG
-               (( right != 5 )) && p0=${p0:0:3}V p1=${p1:0:3}V p2=${p2:0:3}V p3=${p3:0:3}V ;;
-            6) p0=uuuu p1=uuuu p2=uuuu p3=uuuu
-               (( above != 6 )) && p0=tttt p1=uvvu
-               (( below != 6 )) && p2=uvvu p3=vvvv ;;
-            7) p0=${f}x${f}$f p1=xzZ$f p2=xzZx p3=ZzZz ;;
-            8) p0=kkkk p1=kkkk p2=kkkk p3=kkkk
-               (( left != 8 )) && p0=pkkk p1=pkkk p2=pkkk p3=pkkk
-               (( right != 8 )) && p0=${p0:0:3}p p1=${p1:0:3}p p2=${p2:0:3}p p3=${p3:0:3}p
-               (( above != 8 )) && p0=pppp
-               (( below != 8 )) && p3=pppp ;;
-        esac
-        for (( j = 0; j < 4; j++ )); do
-            (( w = (2 * r + PAD) * PW + 4 * c + j ))
-            top=${p0:j:1} bottom=${p1:j:1}
-            pair=$top$bottom
-            [[ ${CELL[$pair]} ]] || CELL[$pair]="$E[38;${INKT[$top]};48;${INKT[$bottom]}m▀"
-            BT[w]=${INKT[$top]} BB[w]=${INKT[$bottom]} BG[w]=${CELL[$pair]}
-            (( w += PW ))
-            top=${p2:j:1} bottom=${p3:j:1}
-            pair=$top$bottom
-            [[ ${CELL[$pair]} ]] || CELL[$pair]="$E[38;${INKT[$top]};48;${INKT[$bottom]}m▀"
-            BT[w]=${INKT[$top]} BB[w]=${INKT[$bottom]} BG[w]=${CELL[$pair]}
-        done
-    done
-}
-
-# ---- the figures: each picture is turned into a function that places its pixels ----
-dd_compile() {   # dd_compile picture suffix colours: makes dd_s_<picture><suffix>_<flip><parity>
-    local -a w=(${DD_ART[$1]})
-    local -i ax ay r i dx dy e n=${#w[@]}
-    local -n ink=$3
-    local line ch set o00="" o01="" o10="" o11=""
-    (( ax = w[0], ay = w[1] ))
-    for (( r = 2; r < n; r++ )); do
-        line=${w[r]}
-        for (( i = 0; i < ${#line}; i++ )); do
-            ch=${line:i:1}
-            [[ $ch == . ]] && continue
-            (( dx = i - ax, dy = r - 2 - ay, e = dy + 1 ))
-            set="='${ink[$ch]}' "
-            if (( dy & 1 )); then o00+="U[b+$(( (dy >> 1) * PW + dx ))]$set" o10+="U[b+$(( (dy >> 1) * PW - dx ))]$set"
-            else o00+="T[b+$(( (dy >> 1) * PW + dx ))]$set" o10+="T[b+$(( (dy >> 1) * PW - dx ))]$set"; fi
-            if (( e & 1 )); then o01+="U[b+$(( (e >> 1) * PW + dx ))]$set" o11+="U[b+$(( (e >> 1) * PW - dx ))]$set"
-            else o01+="T[b+$(( (e >> 1) * PW + dx ))]$set" o11+="T[b+$(( (e >> 1) * PW - dx ))]$set"; fi
-        done
-    done
-    eval "dd_s_$1$2_00() { :; ${o00:-:}; }; dd_s_$1$2_01() { :; ${o01:-:}; }
-          dd_s_$1$2_10() { :; ${o10:-:}; }; dd_s_$1$2_11() { :; ${o11:-:}; }"
-}
-
-dd_load() {   # the colours and the drawing functions for the figures in a cave this wide
-    local pair ch rgb p
-    local -i r g b
-    dd_pictures
-    INK=() HURT=()
-    for pair in "${DD_PALETTE[@]}"; do
-        ch=${pair%%:*} rgb=${pair#*:}
-        r=${rgb%%,*} b=${rgb##*,}
-        rgb=${rgb#*,}
-        g=${rgb%,*}
-        dd_code $r $g $b; INK[$ch]=$R
-        dd_code $(( (r + 510) / 3 )) $(( g / 3 )) $(( b / 3 )); HURT[$ch]=$R
-    done
-    for p in wizard0 wizard1 wizard2; do
-        dd_compile $p "" INK
-        dd_compile $p h HURT
-    done
-    for p in orc1 orc2; do dd_compile $p "" INK; done
-}
-
-# ---- one frame ----
-dd_camera() {   # keep Orrin near the middle of the view (CC CR: the column and row of the cave at its corner);
-                # it moves on in one go when he has gone a good way, so that the whole view is not sent all the time
-    local -i sx sy cc=CC cr=CR
-    (( sx = WX * K / 10000, sy = (WY * K / 10000 - 7) / 2 ))
-    (( CC < 0 )) && (( cc = sx - DW / 2, cr = sy - DR / 2 ))            # a new game or view: he is in the middle
-    # past three tenths of the view from a side it moves, leaving more of the view ahead of him than behind
-    if (( sx - cc < DW * 3 / 10 )); then (( cc = sx - DW * 65 / 100 ))
-    elif (( sx - cc > DW * 7 / 10 )); then (( cc = sx - DW * 35 / 100 ))
-    fi
-    if (( sy - cr < DR * 3 / 10 )); then (( cr = sy - DR * 65 / 100 ))
-    elif (( sy - cr > DR * 7 / 10 )); then (( cr = sy - DR * 35 / 100 ))
-    fi
-    (( cc > PW - DW && (cc = PW - DW), cc < 0 && (cc = 0), cr > PH / 2 - DR && (cr = PH / 2 - DR), cr < 0 && (cr = 0) ))
-    (( cc != CC || cr != CR )) && (( CC = cc, CR = cr, MOVED = 1 ))
-}
-
-dd_order() {   # dd_order y what: keep the list of things to draw sorted, the far ones first
-    local -i i=${#SORT_Y[@]}
-    while (( i > 0 && SORT_Y[i - 1] > $1 )); do
-        SORT_Y[i]=${SORT_Y[i - 1]} SORT_W[i]=${SORT_W[i - 1]}
-        (( i-- ))
-    done
-    SORT_Y[i]=$1 SORT_W[i]=$2
-}
-
-dd_glow() {   # the blue light about the crystal of his staff: it breathes, and flares when he has just shot
-    local -i px py r dx dy d beat
-    (( px = WX * K / 10000 + (FACE ? -5 : 5), py = WY * K / 10000 - 13,
-       beat = NOW / 200 % 6, beat > 3 && (beat = 6 - beat), r = 3 + beat / 2 ))
-    [[ $MODE == playing ]] && (( CLOCK < NEXT_SHOT )) && r=6
-    for (( dy = -r; dy <= r; dy++ )); do
-        for (( dx = -r; dx <= r; dx++ )); do                     # round, and fainter the further out
-            (( d = dx * dx + dy * dy, d <= r * r )) || continue
-            dd_dot $(( px + dx )) $(( py + dy )) "${GLOW[(d > 2) + (d > 8)]}"
-        done
-    done
-}
-
-dd_put() {   # dd_put picture flip x y: a figure with its feet at (x, y), if it is in view
-    local -i px py b
-    (( px = $3 * K / 10000, py = $4 * K / 10000 ))
-    (( px - CC > -8 && px - CC < DW + 8 && py / 2 - CR > -2 && py / 2 - CR < DR + 9 )) || return
-    (( b = (py / 2 + PAD) * PW + px ))
-    "dd_s_$1_$2$(( py & 1 ))"
-}
-
-dd_dot() {   # dd_dot column row colour: one pixel of this frame, counted from the corner of the cave
-    (( $1 >= 0 && $1 < PW && $2 >= 0 && $2 < PH )) || return
-    if (( $2 & 1 )); then U[($2 / 2 + PAD) * PW + $1]=$3; else T[($2 / 2 + PAD) * PW + $1]=$3; fi
-}
-
-dd_shade() {   # dd_shade x y: the shadow under a figure's feet
-    local -i px py i n
-    (( px = $1 * K / 10000, py = $2 * K / 10000 + 1 ))
-    (( px - CC > -8 && px - CC < DW + 8 && py / 2 - CR > -2 && py / 2 - CR < DR + 9 )) || return
-    for (( i = px - 3; i <= px + 4; i++ )); do
-        (( n = (py / 2 + PAD) * PW + i ))
-        if (( py & 1 )); then U[n]=$SHADOW; else T[n]=$SHADOW; fi
-    done
-}
-
-dd_marks() {   # a red mark at the edge of the view for every orc that is still out of sight
-    local -i i px py
-    for i in "${!OX[@]}"; do
-        (( px = OX[i] * K / 10000 - CC, py = OY[i] * K / 10000 - 5 - CR * 2 ))
-        (( px >= 0 && px < DW && py >= 0 && py < DH )) && continue
-        (( px < 0 && (px = 0), px > DW - 2 && (px = DW - 2), py < 0 && (py = 0), py > DH - 2 && (py = DH - 2),
-           px += CC, py += CR * 2 ))
-        dd_dot $px $py "${BURST[hurt]}"
-        dd_dot $(( px + 1 )) $py "${BURST[hurt]}"
-        dd_dot $px $(( py + 1 )) "${BURST[hurt]}"
-        dd_dot $(( px + 1 )) $(( py + 1 )) "${BURST[hurt]}"
-    done
-}
-
-dd_figures() {   # everybody, the far ones first
-    local -i i pose
-    local what suffix=""
-    local -a SORT_Y=() SORT_W=()
-    for i in "${!OX[@]}"; do dd_order ${OY[i]} "o $i"; done
-    dd_order $WY w
-    for what in "${SORT_W[@]}"; do
-        case $what in
-            w) pose=0
-               [[ $MODE == playing ]] && (( WX != GX || WY != GY )) && (( pose = 1 + CLOCK / 125 % 2 ))
-               [[ $MODE == playing ]] && (( CLOCK < SAFE_UNTIL && CLOCK / 100 % 2 == 0 )) && suffix=h
-               dd_put wizard$pose$suffix $FACE $WX $WY ;;
-            "o "*) i=${what#o }
-               dd_put orc$(( 1 + (CLOCK + OB[i]) / 167 % 2 )) ${OF[i]} ${OX[i]} ${OY[i]} ;;
-        esac
-    done
-}
-
-dd_magic() {   # balls, flying pieces and flashes
-    local -i i px py k rad dx dy
-    for i in "${!BX[@]}"; do
-        for (( k = 2; k >= 0; k-- )); do                         # a short bright streak
-            (( px = (BX[i] - BVX[i] * k / 45) * K / 10000, py = (BY[i] - BVY[i] * k / 45) * K / 10000 ))
-            dd_dot $px $py "${MAGIC[k]}"
-        done
-        dd_dot $px $(( py - 1 )) "${MAGIC[1]}"
-        dd_dot $px $(( py + 1 )) "${MAGIC[1]}"
-        dd_dot $(( px - 1 )) $py "${MAGIC[1]}"
-        dd_dot $(( px + 1 )) $py "${MAGIC[1]}"
-    done
-    for i in "${!PX[@]}"; do
-        dd_dot $(( PX[i] * K / 10000 )) $(( (PY[i] - PZ[i]) * K / 10000 )) "${PIECE[PC[i]]}"
-    done
-    for i in "${!FLT[@]}"; do
-        (( px = FLX[i] * K / 10000, py = FLY[i] * K / 10000 ))
-        case ${FLK[i]} in
-            kill | hurt) (( rad = 1 + FLT[i] / 80 )) ;;
-            *) rad=1 ;;
-        esac
-        for (( dy = -rad; dy <= rad; dy++ )); do                 # a ring that opens
-            for (( dx = -rad; dx <= rad; dx++ )); do
-                (( k = dx*dx + dy*dy, k <= rad*rad + 1 && k >= (rad - 1) * (rad - 1) && ((dx + dy) & 1) == 0 )) || continue
-                dd_dot $(( px + dx )) $(( py + dy )) "${BURST[${FLK[i]}]}"
-            done
-        done
-    done
-}
-
-dd_text() {   # dd_text row colour text: centred in the view on a dark patch
-    local -i col i idx len=${#3}
-    (( col = (DW - len) / 2 ))
-    for (( i = 0; i < len; i++ )); do
-        (( col + i >= 0 && col + i < DW )) || continue
-        (( idx = $1 * DW + col + i ))
-        TXT[idx]="$E[38;$2;48;$PATCH""m${3:i:1}"
-        CHANGED[idx]=1
-    done
-}
-
-dd_words() {   # the words over the view, rebuilt only when what they say changes
-    local key="$MODE $NOTE" i
-    local -a lines=()
-    local -i first n
-    [[ $MODE == playing ]] || key+=" $WY $CR $KILLS"
-    [[ $key == "$SAID" ]] && return
-    SAID=$key
-    for i in "${!TXT[@]}"; do CHANGED[i]=1; done
-    TXT=()
-    case $MODE in
-        ready)  lines=("$CYAN" "    THE EMBER RING     " "$YELLOW" "  LEFT CLICK to start  " "$WHITE" "   keep Orrin alive!   ") ;;
-        paused) lines=("$YELLOW" "        PAUSED         " "$WHITE" "  click or P to go on  ") ;;
-        fallen) printf -v i '   orcs slain: %-6d  ' $KILLS
-                lines=("$RED" "   ORRIN HAS FALLEN    " "$WHITE" "$i" "$YELLOW" "  click to try again   ") ;;
-    esac
-    n=$(( ${#lines[@]} / 2 ))
-    if (( n )); then
-        (( first = WY * K / 20000 - CR + 2, first > DR - n - 1 && (first = DR - n - 1), first < 0 && (first = 0) ))
-        for (( i = 0; i < n; i++ )); do dd_text $(( first + i )) "${lines[i * 2]}" "${lines[i * 2 + 1]}"; done
-    fi
-    [[ -n $NOTE ]] && dd_text $(( DR - 2 )) "$GREEN" " $NOTE "
-}
-
-dd_send() {   # one self-contained piece of a frame: under 1024 bytes, which bash writes to a terminal in one go
-    printf '%s' "${E}7${E}[?7l$1${E}[0m${E}[?7h${E}8"
-}
-
-dd_hud() {   # the border lines, with hearts and score
-    local key="$HEARTS $KILLS $BEST" line i item colour
-    local -i used width len inner=$(( BW - 2 ))
-    local -a items
-    [[ $key == "$HUD" ]] && return
-    HUD=$key
-    line="$E[1;${BL}H$E[38;$RULE""m┌" used=0
-    item=""
-    for (( i = 0; i < 3; i++ )); do if (( i < HEARTS )); then item+="♥"; else item+="·"; fi; done
-    printf -v i 'orcs %d  best %d' $KILLS $BEST
-    items=("$RED" "$item" 3 "$YELLOW" "$i" ${#i} "$WHITE" "Orrin Lampwright" 16)
-    for (( width = 0; width < 9; width += 3 )); do
-        (( len = items[width + 2] + 2 ))
-        (( used + len + 1 <= inner )) || continue
-        line+="─$E[38;${items[width]}""m ${items[width + 1]} $E[38;$RULE""m"
-        (( used += len + 1 ))
-    done
-    for (( ; used < inner; used++ )); do line+="─"; done
-    dd_send "$line┐"
-    line="$E[$BH;${BL}H$E[38;$RULE""m└" used=0
-    items=("$CYAN" "L-click shoot" 13 "$WHITE" "R-click run" 11 "$RULE" "P pause" 7)
-    for (( width = 0; width < 9; width += 3 )); do
-        (( len = items[width + 2] + 2 ))
-        (( used + len + 1 <= inner )) || continue
-        line+="─$E[38;${items[width]}""m ${items[width + 1]} $E[38;$RULE""m"
-        (( used += len + 1 ))
-    done
-    for (( ; used < inner; used++ )); do line+="─"; done
-    dd_send "$line┘"
-}
-
-dd_clear_box() {   # dd_clear_box text: the sides of the box, blank inside, with a line of text in the middle
-    local blank out="" text=$1
-    local -i row
-    (( BW > 2 )) || return
-    printf -v blank '%*s' $(( BW - 2 )) ''
-    for (( row = 2; row < BH; row++ )); do
-        out+="$E[$row;${BL}H$E[0m$E[38;$RULE""m│$blank│"
-        (( ${#out} + BW > 900 )) && { dd_send "$out"; out=""; }
-    done
-    if [[ -n $text ]]; then
-        text=${text:0:BW}
-        out+="$E[$(( BH / 2 ));$(( BL + (BW - ${#text}) / 2 ))H$text"
-    fi
-    dd_send "$out"
-}
-
-dd_repaint() {   # forget what is on screen: everything is drawn again
-    SEEN=() HUD="" SAID="" MOVED=1
-}
-
-dd_render() {   # compose this frame and send the characters that differ from what is on screen
-    local -a now=() cells=()
-    local -i c w row col next=-1
-    local v out="" ink=""
-    T=() U=()
-    dd_glow                                 # first: shadows and figures go over the light
-    for c in "${!OX[@]}"; do dd_shade ${OX[c]} ${OY[c]}; done
-    dd_shade $WX $WY
-    dd_figures
-    dd_magic
-    dd_marks
-    for w in "${!T[@]}" "${!U[@]}"; do now[w]=1; done
-    if (( MOVED )); then cells=("${ALL[@]}")                      # the view has moved: all of it
-    else                                                          # only what a figure is or was on
-        for w in "${!now[@]}" "${PREV[@]}"; do
-            (( row = w / PW - PAD - CR, col = w % PW - CC, row >= 0 && row < DR && col >= 0 && col < DW )) &&
-                cells[row * DW + col]=1
-        done
-        for c in "${!CHANGED[@]}"; do cells[c]=1; done
-    fi
-    MOVED=0
-    PREV=("${!now[@]}")
-    CHANGED=()
-    for c in "${!cells[@]}"; do
-        (( w = (c / DW + CR + PAD) * PW + c % DW + CC ))
-        if [[ ${TXT[c]} ]]; then v=${TXT[c]}
-        elif [[ ${T[w]}${U[w]} ]]; then v="$E[38;${T[w]:-${BT[w]}};48;${U[w]:-${BB[w]}}m▀"
-        else v=${BG[w]}
-        fi
-        [[ ${SEEN[c]} == "$v" ]] && continue
-        SEEN[c]=$v
-        if (( c != next )); then
-            out+="$E[$(( FY0 + c / DW ));$(( FX0 + c % DW ))H"
-            ink=""
-        fi
-        (( next = (c + 1) % DW ? c + 1 : -1 ))
-        if [[ $v == "$ink" && $v == *▀ ]]; then out+="▀"; else out+=$v; ink=$v; fi
-        if (( ${#out} > 900 )); then
-            dd_send "$out"
-            out="" next=-1
-        fi
-    done
-    [[ -n $out ]] && dd_send "$out"
-}
-
-# ---- input, the size of the box and the main loop ----
-dd_parse() {   # act on the clicks and keys in IN; a sequence that has not arrived whole waits for the rest
-    local mouse=$'^\e\\[<([0-9]+);([0-9]+);([0-9]+)([Mm])' arrow=$'^\e(\\[|O)([ABCD])'
-    local part=$'^\e(\\[[0-9;<?]*|O)?$' other=$'^\e(\\[[0-?]*[ -/]*[@-~]|O.)' kind key
-    local -i button fx fy
-    while [[ -n $IN ]]; do
-        if [[ $IN =~ $mouse ]]; then
-            (( button = BASH_REMATCH[1], fx = BASH_REMATCH[2] - FX0, fy = BASH_REMATCH[3] - FY0 ))
-            kind=${BASH_REMATCH[4]}
-            IN=${IN:${#BASH_REMATCH[0]}}
-            if [[ $kind == M ]] && (( FITS && (button & 96) == 0 && fx >= 0 && fx < DW && fy >= 0 && fy < DR )); then
-                (( PLAYED = 1, TOUCHED = NOW ))
-                dd_click $(( button & 3 )) $(( ((fx + CC) * 10000 + 5000) / K )) $(( ((fy + CR) * 2 + 1) * 10000 / K ))
-            fi
-        elif [[ $IN =~ $arrow ]]; then
-            kind=${BASH_REMATCH[2]}
-            IN=${IN:${#BASH_REMATCH[0]}}
-            (( PLAYED = 1, TOUCHED = NOW ))
-            (( FITS )) && case $kind in A) dd_key w ;; B) dd_key s ;; C) dd_key d ;; D) dd_key a ;; esac
-        elif [[ $IN =~ $part ]]; then
-            break
-        elif [[ $IN =~ $other ]]; then
-            IN=${IN:${#BASH_REMATCH[0]}}
-        else
-            key=${IN:0:1}
-            IN=${IN:1}
-            case $key in
-                [qQ]) (( FINISHED )) && QUIT=1 ;;              # leaving is for after the installation
-                [wasdpWASDP]) (( PLAYED = 1, TOUCHED = NOW )); (( FITS )) && dd_key "${key,}" ;;
-            esac
-        fi
-    done
-}
-
-dd_input() {   # dd_input milliseconds: wait that long, then act on what arrived
-    local chunk="" wait
-    local -i status
-    printf -v wait '%d.%03d' $(( $1 / 1000 )) $(( $1 % 1000 ))
-    IFS= read -r -t "$wait" -u "$DD_TTY" chunk
-    status=$?
-    (( status == 1 )) && read -r -t "$wait" -u "$DD_NEVER"       # no terminal to read from: just wait
-    (( NOW = ${EPOCHREALTIME//[!0-9]/} / 1000 ))
-    IN+=$chunk
-    [[ -n $IN ]] && dd_parse
-}
-
-dd_build() {   # dd_build columns rows: the view has this size; the cave behind it is several views wide and high
-               # (in a very big window about two). K is the number of pixels for a unit, in hundredths
-    local -i i mw mh
-    (( DW = $1, DR = $2, DH = DR * 2 ))
-    (( FARX = (DW > 64 ? DW : 64) * 375, FARY = (DH > 64 ? DH : 64) * 375 ))    # an orc further off gives up
-    (( K = 40, mw = DW * 3 / 4, mh = DH * 3 / 4,
-       mw < 60 && (mw = 60), mw > 76 && (mw = 76), mh < 46 && (mh = 46), mh > 56 && (mh = 56) ))
-    ALL=()
-    for (( i = 0; i < DW * DR; i++ )); do ALL[i]=1; done
-    CC=-1 CR=0 PREV=()
-    if (( mw == MW && mh == MH )); then dd_camera; return; fi      # the same cave seen through another view
-    (( MW = mw, MH = mh, PW = MW * 4, PH = MH * 4, WW = PW * 10000 / K, WH = PH * 10000 / K,
-       TW = 40000 / K, TH = 40000 / K ))
-    dd_clear_box "digging the cave..."
-    dd_level
-    dd_load
-    dd_paint
-    if [[ -z $MODE || $MODE == ready ]]; then
-        dd_new
-    else                                                        # a game is going on: it goes on in the new cave
-        dd_open_near $WX $WY
-        (( WX = SX, WY = SY, GX = SX, GY = SY, FLOWAT = -1, BUSY = 0 ))
-        OX=() OY=() OF=() OB=() BX=() BY=() BVX=() BVY=() PX=() PY=() PZ=() PVX=() PVY=() PUP=() PC=()
-        FLX=() FLY=() FLT=() FLK=()
-        dd_camera
-    fi
-}
-
-dd_box() {   # where the script says to draw; it says so again after every change of the window's size
-    local line
-    local -a w
-    { line=$(< "$DD_DIR/box"); } 2> /dev/null
-    w=($line)
-    (( ${#w[@]} == 7 )) || return
-    if [[ ${w[*]} == "$SAME" ]]; then                             # the whole line: two processes number it
-        (( STALE && NOW - STALE_AT > 1500 )) || return
-    fi
-    # never draw with a box made for a window of another size: wait for the script to catch up
-    if [[ $(stty size <&"$DD_TTY" 2> /dev/null) != "${w[1]} ${w[2]}" ]]; then (( STALE )) || STALE=1; return; fi
-    if [[ ${w[*]} == "$SAME" ]]; then                             # a resize the script had nothing to say about
-        STALE=0
-        if (( FITS )); then dd_clear_box ""; dd_repaint; else dd_clear_box "bigger window to play"; fi
-        return
-    fi
-    SAME=${w[*]} BL=${w[3]} BW=${w[4]} BH=${w[5]} STALE=0
-    (( FITS = BW - 2 >= 32 && BH - 2 >= 18 ))
-    if (( !FITS )); then
-        dd_clear_box "bigger window to play"
-        return
-    fi
-    local -i columns=$(( BW - 2 > 128 ? 128 : BW - 2 )) rows=$(( BH - 2 > 60 ? 60 : BH - 2 ))
-    (( columns == DW && rows == DR )) || dd_build $columns $rows
-    (( FX0 = BL + 1 + (BW - 2 - DW) / 2, FY0 = 2 + (BH - 2 - DR) / 2 ))
-    dd_clear_box ""
-    dd_repaint
-}
-
-dd_main() {   # dd_main state_dir script_pid: play until the installation is over and nobody is playing
-    local LC_ALL=C E=$'\e' DD_DIR=$1 parent=$2 DD_TTY DD_NEVER IN="" NOTE="" SAME="" MODE="" HUD="" SAID="" R
-    local READY=FWA SPARE=FWB
-    local -i NOW LAST WOKE DT=50 FRAME=0 STALE=0 STALE_AT=0 FITS=0 PLAYED=0 TOUCHED=0 QUIT=0 OVER=0
-    local -i FINISHED=0 TRUECOLOR=0 K=40 DW=0 DR=0 DH=0 WW=0 WH=0 PAD=8 BL=1 BW=0 BH=0 FX0=1 FY0=1 repair=0
-    local -i FARX=0 FARY=0 BUSY=0 HEAD=0 LIMIT=0 LEFT=0 PW=0 PH=0 CC=0 CR=0 MOVED=1 MW=0 MH=0 TW=1 TH=1 FLOWAT=-1 SX SY TX TY UX UY DIST WX=0 WY=0 GX=0 GY=0 FACE=0 HEARTS=3 KILLS=0 BEST=0 CLOCK=0
-    local -i NEXT_ORC=0 NEXT_SHOT=0 SAFE_UNTIL=0 FELL=0 ORC_N=0 BALL_N=0 BIT_N=0 FLASH_N=0
-    local -a TILE SOLID STOPS FWA FWB FG TODO WANT GATEX GATEY OX OY OF OB BX BY BVX BVY PX PY PZ PVX PVY PUP PC FLX FLY FLT FLK
-    local -a BT BB BG ALL T U PREV SEEN CHANGED TXT
-    local -a PIECE MAGIC GLOW DD_PALETTE
-    local -A DD_ART INK HURT BURST
-    local WHITE YELLOW RED GREEN CYAN RULE PATCH SHADOW
-    set -f
-    trap 'exit 0' TERM HUP                                       # every piece sent restores the terminal itself
-    trap 'STALE=1' WINCH
-    trap '' INT TTIN
-    renice -n 10 -p "$BASHPID" > /dev/null 2>&1                  # the installation beside it comes first
-    { exec {DD_TTY}< /dev/tty; } 2> /dev/null || return 1
-    exec {DD_NEVER}<> <(:)
-    # under sudo COLORTERM is lost, so an xterm-like terminal is taken to show all colours
-    [[ $COLORTERM == truecolor || $COLORTERM == 24bit || $TERM == xterm* ]] && TRUECOLOR=1
-    dd_code 240 240 240; WHITE=$R
-    dd_code 255 214 72; YELLOW=$R
-    dd_code 240 64 48; RED=$R
-    dd_code 90 240 120; GREEN=$R
-    dd_code 104 216 255; CYAN=$R
-    dd_code 110 110 122; RULE=$R
-    dd_code 16 14 22; PATCH=$R
-    dd_code 18 16 22; SHADOW=$R
-    dd_code 255 255 255; MAGIC[0]=$R
-    dd_code 110 220 255; MAGIC[1]=$R
-    dd_code 60 150 236; MAGIC[2]=$R
-    dd_code 36 90 180; MAGIC[3]=$R
-    dd_code 110 190 255; GLOW[0]=$R
-    dd_code 56 110 204; GLOW[1]=$R
-    dd_code 42 72 136; GLOW[2]=$R
-    dd_code 255 160 50; BURST[kill]=$R
-    dd_code 255 60 30; BURST[hurt]=$R
-    dd_code 110 200 255; BURST[shot]=$R
-    dd_code 170 225 255; BURST[spark]=$R
-    dd_inks
-    (( NOW = ${EPOCHREALTIME//[!0-9]/} / 1000, LAST = NOW, WOKE = NOW, TOUCHED = NOW ))
-
-    while kill -0 "$parent" 2> /dev/null; do
-        (( STALE == 1 )) && (( STALE = 2, STALE_AT = NOW ))
-        (( FRAME++ % 4 == 0 || STALE )) && dd_box
-        [[ -e $DD_DIR/done ]] && FINISHED=1
-        local -i lively=0 wait
-        [[ $MODE == playing ]] && lively=1
-        [[ $MODE != paused ]] && (( ${#PX[@]} + ${#FLT[@]} )) && lively=1
-        (( NOW = ${EPOCHREALTIME//[!0-9]/} / 1000 ))
-        # up to 18 frames a second: the time spent on the last one is not waited again
-        (( wait = lively ? 55 - (NOW - WOKE) : PLAYED ? 150 : 250, wait < 10 && (wait = 10) ))
-        dd_input $wait
-        WOKE=$NOW
-        (( DT = NOW - LAST, DT > 100 && (DT = 100), DT < 1 && (DT = 1), LAST = NOW ))
-        if (( FINISHED && (QUIT || !PLAYED || NOW - TOUCHED > 30000) )); then OVER=1; break; fi
-        (( FITS && !STALE )) || continue
-        dd_step
-        [[ $MODE == paused ]] || dd_effects
-        (( FINISHED )) && NOTE="SETUP FINISHED - Q to leave"
-        dd_camera
-        dd_words
-        dd_hud
-        if (( FRAME % 3 == 0 )); then                             # repair, row by row, whatever wrote over us
-            local -i c
-            (( repair = (repair + 1) % DR ))
-            for (( c = repair * DW; c < (repair + 1) * DW; c++ )); do SEEN[c]="" CHANGED[c]=1; done
-        fi
-        dd_render
-    done
-
-    (( OVER && !STALE && BW > 2 )) || return 0                    # what stays on screen afterwards
-    if (( !FITS )); then dd_clear_box "SETUP FINISHED"; return 0; fi
-    OX=() OY=() OF=() OB=() BX=() BY=() BVX=() BVY=() PX=() FLT=()
-    MODE=playing SAFE_UNTIL=0 GX=$WX GY=$WY HEARTS=3
-    NOTE="SETUP FINISHED"
-    if (( BEST == 1 )); then NOTE+=" - 1 orc slain"; elif (( BEST )); then NOTE+=" - $BEST orcs slain"; fi
-    dd_camera
-    dd_repaint
-    dd_words
-    dd_hud
-    dd_render
-    return 0
-}
-
-dd_pictures() {   # hand-drawn, a pixel to a letter: "ax ay" (the pixel at the feet) and then the rows, facing right
-    DD_PALETTE=(
-        # Orrin: cap and brass goggles, face, long beard, coat, cloak, belt, boots, and a long staff forked about a blue crystal
-        C:136,138,146 c:96,98,108 g:226,178,72 J:150,236,255 f:242,190,144 d:196,136,102 e:40,26,30
-        w:250,250,252 v:200,202,210 r:142,144,152 R:106,108,116 u:132,84,46 s:146,108,70
-        l:120,204,255 L:236,252,255 b:112,76,52 m:84,86,96
-        # orcs: skin, eyes, horns and tusks, iron cap, leather, cleaver, red cloth, mouth
-        G:132,214,66 k:70,138,40 y:255,226,40 t:240,232,200 q:142,146,162 Q:90,94,110 A:174,100,48
-        a:116,64,34 x:228,234,246 X:146,156,176 z:192,46,36 D:52,20,20
-    )
-    local cap="4 14 .........L.. ........lLl. ...CCC..sls. .CCCCCC..s.. .CgJgCgJ.s.. cccccccc.s.."
-    local coat="wwfeffef.s.. wwvfddfw.s.. wwwwwwww.s.. mvwwwwwrrf.. mmvwwwvr.s.. mmugvwvu.s.. mmrrrvrR.s.."
-    coat+=" mmrrRRrr.s.."
-    local orc="4 11 .t.....t... .tqqqqqt... ..qqqqq..x. .QQQQQQQ.xx kGyyGyyGkxX .kGGkkGG.xX ..tDDDt..xX"
-    orc+=" .aAAGGAAas. GAAAaaAAGG. G.zzzzz..s."
-    DD_ART=(
-        [wizard0]="$cap $coat m.bb..bb.s.."
-        [wizard1]="$cap $coat mbb....b.s.."
-        [wizard2]="$cap $coat .m.bbbb..s.."
-        [orc1]="$orc ..kk..kk... .kk....kk.."
-        [orc2]="$orc ...kk.kk... ...kk.kk..."
-    )
-}
-
-# Where the game may draw: the right side, above the progress bar (width 0 = no room just now)
-ui_publish_game() {
-    (( GAME_ON )) || return 0
-    local w=$RP_W
-    [[ $ART_NAME == none ]] && w=0
-    GAME_GEN=$(( GAME_GEN + 1 ))
-    printf '%s %s %s %s %s %s .\n' "$GAME_GEN" "$L" "$C" "$RP_COL" "$w" "$(( L - 1 ))" > "$UI_DIR/box"
-}
-
-# Keys arrive one by one without being echoed, and the terminal reports mouse clicks
-ui_game_prepare() {
-    ui_game_possible || return 0
-    GAME_STTY=$(stty -g < /dev/tty 2> /dev/null) || return 0
-    stty -echo -icanon min 1 time 0 < /dev/tty || return 0
-    printf '\e[?1000h\e[?1006h' >&4
-    GAME_ON=1
-    trap '' TSTP                                  # Ctrl+Z would leave the mouse reports switched on
-    [[ -t 0 ]] && exec 0< /dev/null               # no installer may wait for keys that now belong to the game
-}
-
-ui_game_start() {
-    (( GAME_ON )) || return 0
-    ui_publish_game
-    dd_main "$UI_DIR" "$$" >&4 2>> "$OUTPUT_LOG" &
-    GAME_PID=$!
-}
-
-# Mouse reports off and the keyboard as before; clicks that are still on their way are thrown away
-ui_game_restore() {
-    local junk
-    printf '\e[?1000l\e[?1006l\e[?7h' >&4
-    while IFS= read -rs -n 1000 -t 0.1 junk; do :; done < /dev/tty
-    stty "$GAME_STTY" < /dev/tty 2> /dev/null
-}
-
-ui_game_stop() {
-    (( GAME_ON )) || return 0
-    GAME_ON=0
-    kill "$GAME_PID" 2> /dev/null
-    wait "$GAME_PID" 2> /dev/null
-    ui_game_restore
-}
-
-# The installation is over. Whoever is playing may go on until Q (or half a minute without input);
-# if nobody has touched the game it leaves at once.
-ui_game_wait() {
-    (( UI_ACTIVE && GAME_ON )) || return 0
-    : > "$UI_DIR/done"
-    trap 'kill "$GAME_PID" 2> /dev/null' INT
-    wait "$GAME_PID" 2> /dev/null
 }
 
 # Turn the animated screen on (does nothing when it cannot or should not run)
@@ -1982,7 +921,7 @@ ui_start() {
     DPKG_FLAGS=(--force-confdef --force-confold)
     APT_FLAGS=(-o APT::Cmd::Disable-Script-Warning=true -o Dpkg::Progress-Fancy=0
                -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)   # a changed config file: keep the current one
-    (( ART_PICKED )) || ui_pick_picture      # the menu may have shown it already
+    ui_pick_picture
     LAYOUT=plain
     ui_side_fits && LAYOUT=side
     ui_layout
@@ -1992,7 +931,6 @@ ui_start() {
     [[ $LAYOUT == side ]] && ui_publish_layout
     UI_ACTIVE=1
     ui_draw_static full
-    ui_game_prepare
     if [[ $LAYOUT == side ]]; then
         exec > >(ui_panel_proc 2> /dev/null) 2>&1      # a process that draws the output on the left of the screen (and logs it)
     else
@@ -2001,7 +939,6 @@ ui_start() {
     TEE_PID=$!
     ui_animator "$$" > /dev/null 2>&1 &
     ANIM_PID=$!
-    ui_game_start
 }
 
 # Turn it off again (also runs when the script exits for any reason)
@@ -2011,7 +948,6 @@ ui_stop() {
     UI_ACTIVE=0
     kill "$ANIM_PID" 2> /dev/null
     wait "$ANIM_PID" 2> /dev/null
-    ui_game_stop
     size=$(stty size <&4 2> /dev/null)                 # the window may have been resized
     [[ -n $size ]] && { L=${size% *}; C=${size#* }; }
     ui_draw_bar force                                  # last look at the progress bar
@@ -3170,7 +2106,7 @@ menu_style() {
     MENU_PICTURE=0
     if menu_unicode && ui_art_ok; then
         MENU_PICTURE=1
-        (( ART_PICKED )) || ui_pick_picture        # the animation shows the same picture afterwards
+        ui_pick_picture
     fi
 }
 
@@ -3913,7 +2849,6 @@ if (( DEMO )); then
     demo_setup
     ui_finish
     print_summary
-    ui_game_wait
     exit 0
 fi
 
@@ -3921,7 +2856,6 @@ install_selected_apps
 
 ui_finish
 print_summary
-ui_game_wait
 if (( ${#FAILED_STEPS[@]} > 0 )); then
     exit 1
 fi
